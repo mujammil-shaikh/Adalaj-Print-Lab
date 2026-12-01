@@ -18,8 +18,16 @@ import type {
   AuditLogEntry,
   LooseStockRecord
 } from '../types';
-import { default500gTemplate, turmeric500gOverrideTemplate, normalizePackSize } from './layoutRegistry';
+import {
+  default500gTemplate,
+  pack100gFlatPouchDefaultTmpl,
+  pack200gFlatPouchDefaultTmpl,
+  pack500gFlatPouchDefaultTmpl,
+  turmeric500gOverrideTemplate,
+  normalizePackSize
+} from './layoutRegistry';
 import { parseDateInput, formatCalendarDateDMY, formatCalendarDateISO, calculateBestBeforeDate } from '../domain/dates';
+import { CLIENT_TAB_ID, scheduleServerSyncPush } from './serverSync';
 
 export class LabelStudioDatabase extends Dexie {
   businesses!: Table<Business, string>;
@@ -96,10 +104,19 @@ export const universalSyncChannel = typeof BroadcastChannel !== 'undefined'
 if (universalSyncChannel) {
   universalSyncChannel.onmessage = async (evt) => {
     if (evt.data?.type === 'UNIVERSAL_SNAPSHOT_BROADCAST' && evt.data?.snapshot) {
+      if (evt.data?.clientId === CLIENT_TAB_ID) return;
       try {
-        await restoreFromUniversalSnapshot(evt.data.snapshot);
+        await restoreFromUniversalSnapshot(evt.data.snapshot, { skipServerPush: true });
         if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('als_storage_synced', { detail: evt.data.snapshot.timestamp }));
+          window.dispatchEvent(
+            new CustomEvent('als_storage_synced', {
+              detail: {
+                timestamp: evt.data.snapshot.timestamp,
+                clientId: evt.data.clientId || 'broadcast',
+                source: 'remote',
+              },
+            })
+          );
         }
       } catch (e) {
         console.warn('Universal sync broadcast error:', e);
@@ -109,11 +126,14 @@ if (universalSyncChannel) {
 }
 
 /**
- * Universal Dual-Layer Snapshot Mirror
- * Persists the entire database into localStorage and broadcasts across all tabs/windows
- * guaranteeing 100% data retention and real-time cross-tab synchronization.
+ * Universal Dual-Layer + Cloud Server Snapshot Mirror
+ * Persists the entire database into localStorage, broadcasts across all tabs/windows,
+ * and pushes to the cloud server so any browser/device stays live-synchronized.
  */
-export async function saveUniversalSnapshot(): Promise<UniversalDatabaseSnapshot | null> {
+export async function saveUniversalSnapshot(options?: {
+  skipServerPush?: boolean;
+  immediate?: boolean;
+}): Promise<UniversalDatabaseSnapshot | null> {
   try {
     const snapshot: UniversalDatabaseSnapshot = {
       version: 2,
@@ -139,14 +159,30 @@ export async function saveUniversalSnapshot(): Promise<UniversalDatabaseSnapshot
 
     if (universalSyncChannel) {
       try {
-        universalSyncChannel.postMessage({ type: 'UNIVERSAL_SNAPSHOT_BROADCAST', snapshot });
+        universalSyncChannel.postMessage({
+          type: 'UNIVERSAL_SNAPSHOT_BROADCAST',
+          snapshot,
+          clientId: CLIENT_TAB_ID,
+        });
       } catch {
         // ignore
       }
     }
 
+    if (!options?.skipServerPush) {
+      scheduleServerSyncPush(snapshot, Boolean(options?.immediate));
+    }
+
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('als_storage_synced', { detail: snapshot.timestamp }));
+      window.dispatchEvent(
+        new CustomEvent('als_storage_synced', {
+          detail: {
+            timestamp: snapshot.timestamp,
+            clientId: CLIENT_TAB_ID,
+            source: 'local',
+          },
+        })
+      );
     }
     return snapshot;
   } catch (err) {
@@ -158,7 +194,10 @@ export async function saveUniversalSnapshot(): Promise<UniversalDatabaseSnapshot
 /**
  * Restores all database tables from a universal snapshot object or localStorage
  */
-export async function restoreFromUniversalSnapshot(snapshotObj?: UniversalDatabaseSnapshot): Promise<boolean> {
+export async function restoreFromUniversalSnapshot(
+  snapshotObj?: UniversalDatabaseSnapshot,
+  options?: { skipServerPush?: boolean }
+): Promise<boolean> {
   try {
     let snapshot = snapshotObj;
     if (!snapshot) {
@@ -191,19 +230,38 @@ export async function restoreFromUniversalSnapshot(snapshotObj?: UniversalDataba
       db.looseStock,
       db.auditLogs
     ], async () => {
-      if (t.businesses?.length) await db.businesses.bulkPut(t.businesses);
-      if (t.brands?.length) await db.brands.bulkPut(t.brands);
-      if (t.products?.length) await db.products.bulkPut(t.products);
-      if (t.skus?.length) await db.skus.bulkPut(t.skus);
-      if (t.packProfiles?.length) await db.packProfiles.bulkPut(t.packProfiles);
-      if (t.machineProfiles?.length) await db.machineProfiles.bulkPut(t.machineProfiles);
-      if (t.mediaProfiles?.length) await db.mediaProfiles.bulkPut(t.mediaProfiles);
-      if (t.templates?.length) await db.templates.bulkPut(t.templates);
-      if (t.batches?.length) await db.batches.bulkPut(t.batches);
-      if (t.printJobs?.length) await db.printJobs.bulkPut(t.printJobs);
-      if (t.looseStock?.length) await db.looseStock.bulkPut(t.looseStock);
-      if (t.auditLogs?.length) await db.auditLogs.bulkPut(t.auditLogs);
+      if (t.businesses?.length) { await db.businesses.clear(); await db.businesses.bulkPut(t.businesses); }
+      if (t.brands?.length) { await db.brands.clear(); await db.brands.bulkPut(t.brands); }
+      if (t.products?.length) { await db.products.clear(); await db.products.bulkPut(t.products); }
+      if (t.skus?.length) { await db.skus.clear(); await db.skus.bulkPut(t.skus); }
+      if (t.packProfiles?.length) { await db.packProfiles.clear(); await db.packProfiles.bulkPut(t.packProfiles); }
+      if (t.machineProfiles?.length) { await db.machineProfiles.clear(); await db.machineProfiles.bulkPut(t.machineProfiles); }
+      if (t.mediaProfiles?.length) { await db.mediaProfiles.clear(); await db.mediaProfiles.bulkPut(t.mediaProfiles); }
+      if (Array.isArray(t.templates)) {
+        await db.templates.clear();
+        if (t.templates.length) await db.templates.bulkPut(t.templates);
+      }
+      if (Array.isArray(t.batches)) {
+        await db.batches.clear();
+        if (t.batches.length) await db.batches.bulkPut(t.batches);
+      }
+      if (Array.isArray(t.printJobs)) {
+        await db.printJobs.clear();
+        if (t.printJobs.length) await db.printJobs.bulkPut(t.printJobs);
+      }
+      if (Array.isArray(t.looseStock)) {
+        await db.looseStock.clear();
+        if (t.looseStock.length) await db.looseStock.bulkPut(t.looseStock);
+      }
+      if (Array.isArray(t.auditLogs)) {
+        await db.auditLogs.clear();
+        if (t.auditLogs.length) await db.auditLogs.bulkPut(t.auditLogs);
+      }
     });
+
+    if (snapshotObj && !options?.skipServerPush) {
+      scheduleServerSyncPush(snapshot, true);
+    }
     return true;
   } catch (err) {
     console.error('Failed to restore from universal snapshot:', err);
@@ -346,7 +404,7 @@ export async function healBatchesAndAllocations(): Promise<boolean> {
 
     if (hasChanges && healedBatches.length > 0) {
       await db.batches.bulkPut(healedBatches);
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ skipServerPush: true });
     }
     return hasChanges;
   } catch (err) {
@@ -365,13 +423,13 @@ async function doInitializeDatabase() {
 
   // First check if an existing universal snapshot exists in localStorage before applying factory seeds
   if (businessCount === 0 || tmplCount === 0) {
-    const restored = await restoreFromUniversalSnapshot();
+    const restored = await restoreFromUniversalSnapshot(undefined, { skipServerPush: true });
     if (restored) {
       const current = await db.templates.toArray();
       const { updated, changed } = sanitizeTemplatesForCutoff(current);
       if (changed) {
         await db.templates.bulkPut(updated);
-        await saveUniversalSnapshot();
+        await saveUniversalSnapshot({ skipServerPush: true });
       }
       await healBatchesAndAllocations();
       return;
@@ -384,7 +442,7 @@ async function doInitializeDatabase() {
     const { updated, changed } = sanitizeTemplatesForCutoff(current);
     if (changed) {
       await db.templates.bulkPut(updated);
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ skipServerPush: true });
     }
     await healBatchesAndAllocations();
 
@@ -571,12 +629,12 @@ async function doInitializeDatabase() {
       skus.push({
         id: `sku_${p.shortCode.toLowerCase()}_${sz.replace(/\s+/g, '')}`,
         productId: p.id,
-        packType: 'Stand-up Pouch',
+        packType: 'Flat Pouch',
         packSize: sz,
         netWeightGrams: netGrams,
         unit: sz.includes('kg') ? 'kg' : 'g',
         mrp: seedMrp,
-        templateId: sz === '500 g' ? 'tmpl_pack_default_500g' : 'tmpl_adalaj_6line',
+        templateId: sz === '500 g' ? 'tmpl_pack_default_500g_flat_pouch' : sz === '200 g' ? 'tmpl_pack_default_200g_flat_pouch' : 'tmpl_pack_default_100g_flat_pouch',
         enabled: true
       });
     });
@@ -922,7 +980,9 @@ async function doInitializeDatabase() {
     };
     await db.templates.bulkPut([
       defaultTemplate, 
-      pack100gDefaultTmpl, 
+      pack100gDefaultTmpl,
+      pack100gFlatPouchDefaultTmpl,
+      pack200gFlatPouchDefaultTmpl,
       pack500gDefaultTmpl, 
       pack500gFlatPouchDefaultTmpl,
       turmeric100gTmpl,
@@ -1024,6 +1084,6 @@ async function doInitializeDatabase() {
 
   await healBatchesAndAllocations();
 
-  // Seed snapshot mirror immediately
-  await saveUniversalSnapshot();
+  // Seed local snapshot mirror without pushing factory defaults over cloud server
+  await saveUniversalSnapshot({ skipServerPush: true });
 }

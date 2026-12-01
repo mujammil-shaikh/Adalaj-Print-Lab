@@ -12,6 +12,11 @@ import {
   generateUniversalSyncString,
   sanitizeTemplatesForCutoff
 } from './services/db';
+import {
+  CLIENT_TAB_ID,
+  pullSnapshotFromServer,
+  pollServerForRemoteChanges
+} from './services/serverSync';
 import { actionRegistry } from './services/actionRegistry';
 import type { 
   Business, 
@@ -170,14 +175,14 @@ export default function App() {
 
     if (templatesToEnsure.length > 0) {
       await db.templates.bulkPut(templatesToEnsure);
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ skipServerPush: true });
     }
 
     // Auto-heal cut-off letters in previously cached/saved templates
     const { updated: sanitizedTmpls, changed } = sanitizeTemplatesForCutoff(currentTmpls);
     if (changed) {
       await db.templates.bulkPut(sanitizedTmpls);
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ skipServerPush: true });
     }
 
     setBusiness(bizzes[0] || null);
@@ -196,14 +201,22 @@ export default function App() {
     const savedSkuId = localStorage.getItem('als_active_sku_id');
     const savedBatchId = localStorage.getItem('als_active_batch_id');
     const savedMachineId = localStorage.getItem('als_active_machine_id');
+    const savedPackType = localStorage.getItem('als_active_pack_type') || 'flat_pouch';
+    const normPackType = normalizePackType(savedPackType);
+    if (!localStorage.getItem('als_active_pack_type')) {
+      localStorage.setItem('als_active_pack_type', normPackType);
+    }
 
     const resolvedProd = prods.find(p => p.id === savedProdId) || prods.find(p => p.shortCode === 'ADRC') || prods.find(p => p.shortCode === 'ADTP') || prods[0];
-    const resolvedSku = skuList.find(s => s.id === savedSkuId && s.productId === resolvedProd?.id) ||
-      skuList.find(s => s.productId === resolvedProd?.id && s.packSize === '500 g') ||
-      skuList.find(s => s.productId === resolvedProd?.id && s.packSize === '100 g') ||
+    const savedSkuObj = savedSkuId ? skuList.find(s => s.id === savedSkuId) : null;
+    const desiredNormSize = savedSkuObj ? normalizePackSize(savedSkuObj.packSize) : '100g';
+    const resolvedSku =
+      skuList.find(s => s.id === savedSkuId && s.productId === resolvedProd?.id) ||
+      skuList.find(s => s.productId === resolvedProd?.id && normalizePackSize(s.packSize) === desiredNormSize) ||
+      skuList.find(s => s.productId === resolvedProd?.id && normalizePackSize(s.packSize) === '100g') ||
       skuList.find(s => s.productId === resolvedProd?.id) ||
       skuList[0];
-    const resolvedPack = packs.find(p => p.name === resolvedSku?.packSize) || packs[0];
+    const resolvedPack = packs.find(p => normalizePackSize(p.name) === normalizePackSize(resolvedSku?.packSize || '100g')) || packs[0];
     const resolvedBatch = bts.find(b => b.id === savedBatchId && b.productId === resolvedProd?.id) ||
       bts.find(b => b.productId === resolvedProd?.id) ||
       bts.find(b => b.id === 'ADRC001') ||
@@ -216,13 +229,14 @@ export default function App() {
 
     const savedTemplateId = localStorage.getItem('als_active_template_id');
     const savedDraftStr = localStorage.getItem('als_active_template_draft');
+    const resolvedNormSize = normalizePackSize(resolvedSku?.packSize || '100g');
     let defaultTemplate: Template | null = null;
     if (savedDraftStr) {
       try {
         const parsed = JSON.parse(savedDraftStr);
         if (parsed && parsed.id && parsed.objects && Array.isArray(parsed.objects)) {
-          const normSize = normalizePackSize(resolvedSku?.packSize || '100g');
-          if (parsed.id === savedTemplateId || parsed.packSizeScope === normSize) {
+          const parsedType = normalizePackType(parsed.packTypeScope || normPackType);
+          if (parsed.packSizeScope === resolvedNormSize && parsedType === normPackType) {
             defaultTemplate = parsed;
             const existingIdx = currentTmpls.findIndex(t => t.id === parsed.id);
             if (existingIdx >= 0) {
@@ -238,11 +252,13 @@ export default function App() {
       }
     }
     if (!defaultTemplate && savedTemplateId) {
-      defaultTemplate = currentTmpls.find(t => t.id === savedTemplateId) || null;
+      const candidate = currentTmpls.find(t => t.id === savedTemplateId) || null;
+      if (candidate && candidate.packSizeScope === resolvedNormSize && (!candidate.packTypeScope || normalizePackType(candidate.packTypeScope) === normPackType)) {
+        defaultTemplate = candidate;
+      }
     }
     if (!defaultTemplate) {
-      const pType = localStorage.getItem('als_active_pack_type') || resolvedSku?.packType || 'flat_pouch';
-      const initialResolved = resolveLayout(resolvedProd?.id || '', resolvedSku?.packSize || '100 g', pType, currentTmpls, packs);
+      const initialResolved = resolveLayout(resolvedProd?.id || '', resolvedSku?.packSize || '100 g', normPackType, currentTmpls, packs);
       defaultTemplate = initialResolved.template;
     }
 
@@ -256,7 +272,19 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadDatabase();
+    let cancelled = false;
+    const bootstrap = async () => {
+      await loadDatabase();
+      if (cancelled) return;
+      const pullRes = await pullSnapshotFromServer(
+        (snap) => restoreFromUniversalSnapshot(snap, { skipServerPush: true }),
+        () => saveUniversalSnapshot({ skipServerPush: true })
+      );
+      if (!cancelled && pullRes.updated) {
+        await loadDatabase();
+      }
+    };
+    bootstrap();
 
     // Check theme preference
     const savedTheme = localStorage.getItem('als_theme') as 'dark' | 'light';
@@ -266,23 +294,59 @@ export default function App() {
         document.documentElement.classList.add('theme-light');
       }
     }
+    return () => {
+      cancelled = true;
+    };
   }, [loadDatabase]);
 
-  // Real-time Cross-Tab & Cross-Window State Synchronization
+  // Real-time Cross-Tab, Cross-Browser, & Cross-Device Live Synchronization
   useEffect(() => {
-    const handleStorageSynced = () => {
+    const handleStorageSynced = (evt: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      if (detail && detail.clientId === CLIENT_TAB_ID) return;
       loadDatabase();
     };
+    const handleRemoteSync = () => {
+      loadDatabase();
+    };
+    const checkRemoteNow = async () => {
+      const updated = await pollServerForRemoteChanges(
+        (snap) => restoreFromUniversalSnapshot(snap, { skipServerPush: true }),
+        () => saveUniversalSnapshot({ skipServerPush: true })
+      );
+      if (updated) {
+        await loadDatabase();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkRemoteNow();
+      }
+    };
+
+    const pollInterval = setInterval(() => {
+      void checkRemoteNow();
+    }, 3000);
+
     window.addEventListener('als_storage_synced', handleStorageSynced);
+    window.addEventListener('als_remote_sync_applied', handleRemoteSync);
     window.addEventListener('storage', handleStorageSynced);
+    window.addEventListener('focus', checkRemoteNow);
+    window.addEventListener('online', checkRemoteNow);
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
+      clearInterval(pollInterval);
       window.removeEventListener('als_storage_synced', handleStorageSynced);
+      window.removeEventListener('als_remote_sync_applied', handleRemoteSync);
       window.removeEventListener('storage', handleStorageSynced);
+      window.removeEventListener('focus', checkRemoteNow);
+      window.removeEventListener('online', checkRemoteNow);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [loadDatabase]);
 
   // Handle immediate in-memory template changes from Designer View with instant DB persistence
-  const handleTemplateChange = useCallback((updatedTmpl: Template) => {
+  const handleTemplateChange = useCallback((updatedTmpl: Template, skipPersist?: boolean) => {
     setActiveTemplate(updatedTmpl);
     setTemplates(prev => {
       const idx = prev.findIndex(t => t.id === updatedTmpl.id);
@@ -293,8 +357,10 @@ export default function App() {
       }
       return [updatedTmpl, ...prev];
     });
-    db.templates.put(updatedTmpl).catch(console.error);
-    saveUniversalSnapshot().catch(console.error);
+    if (!skipPersist) {
+      db.templates.put(updatedTmpl).catch(console.error);
+      saveUniversalSnapshot().catch(console.error);
+    }
   }, []);
 
   // Toggle Theme
@@ -521,7 +587,7 @@ export default function App() {
     const newSkus: SKU[] = newProd.allowedPackSizes.map(sz => ({
       id: `sku_${newProd.shortCode.toLowerCase()}_${sz.replace(/\s+/g, '')}`,
       productId: newProd.id,
-      packType: 'Stand-up Pouch',
+      packType: 'Flat Pouch',
       packSize: sz,
       netWeightGrams: sz.includes('kg') ? parseFloat(sz) * 1000 : parseFloat(sz),
       unit: sz.includes('kg') ? 'kg' : 'g',
@@ -708,7 +774,7 @@ export default function App() {
 
     const newLogs = await db.auditLogs.toArray();
     setAuditLogs(newLogs);
-    await saveUniversalSnapshot();
+    await saveUniversalSnapshot({ immediate: true });
   };
 
   // Tier 1: Save General Default for all packages of this pack size & packaging type
@@ -718,9 +784,9 @@ export default function App() {
 
     if (packTypeOrCurrentProdId && packTypeOrCurrentProdId.startsWith('prod_')) {
       prodId = packTypeOrCurrentProdId;
-      packType = tmplToSave.packTypeScope || 'standup_pouch';
+      packType = tmplToSave.packTypeScope || 'flat_pouch';
     } else {
-      packType = packTypeOrCurrentProdId || tmplToSave.packTypeScope || 'standup_pouch';
+      packType = packTypeOrCurrentProdId || tmplToSave.packTypeScope || 'flat_pouch';
     }
 
     const norm = normalizePackSize(packSize);
@@ -784,7 +850,7 @@ export default function App() {
     });
     const newLogs = await db.auditLogs.toArray();
     setAuditLogs(newLogs);
-    await saveUniversalSnapshot();
+    await saveUniversalSnapshot({ immediate: true });
   };
 
   // Tier 2: Save Custom Override specifically for this product, pack size & packaging type
@@ -815,7 +881,7 @@ export default function App() {
     });
     const newLogs = await db.auditLogs.toArray();
     setAuditLogs(newLogs);
-    await saveUniversalSnapshot();
+    await saveUniversalSnapshot({ immediate: true });
   };
 
   // Revert Custom Override back to General Pack Size Default
@@ -849,7 +915,7 @@ export default function App() {
     });
     const newLogs = await db.auditLogs.toArray();
     setAuditLogs(newLogs);
-    await saveUniversalSnapshot();
+    await saveUniversalSnapshot({ immediate: true });
   };
 
   // Print completed mutation
@@ -889,6 +955,7 @@ export default function App() {
 
     const newLogs = await db.auditLogs.toArray();
     setAuditLogs(newLogs);
+    await saveUniversalSnapshot({ immediate: true });
   };
 
   const handleSelectMachine = async (mach: MachineProfile) => {
@@ -996,13 +1063,18 @@ export default function App() {
               const pBatch = ensureBatchForProduct(p, batches);
               setActiveBatch(pBatch);
               localStorage.setItem('als_active_batch_id', pBatch.id);
-              const pSku = skus.find(s => s.productId === p.id && s.packSize === activeSku?.packSize) || skus.find(s => s.productId === p.id);
+              const currentSizeNorm = normalizePackSize(activeSku?.packSize || '100 g');
+              const pSku =
+                skus.find(s => s.productId === p.id && normalizePackSize(s.packSize) === currentSizeNorm) ||
+                skus.find(s => s.productId === p.id && normalizePackSize(s.packSize) === '100g') ||
+                skus.find(s => s.productId === p.id);
               if (pSku) {
                 setActiveSku(pSku);
                 localStorage.setItem('als_active_sku_id', pSku.id);
-                const pType = localStorage.getItem('als_active_pack_type') || pSku.packType || 'flat_pouch';
+                const pType = localStorage.getItem('als_active_pack_type') || 'flat_pouch';
                 const resolved = resolveLayout(p.id, pSku.packSize, pType, templates, packProfiles);
                 setActiveTemplate(resolved.template);
+                localStorage.setItem('als_active_template_id', resolved.template.id);
               }
             }}
             onSelectBatch={b => {
@@ -1075,13 +1147,18 @@ export default function App() {
               const pBatch = ensureBatchForProduct(p, batches);
               setActiveBatch(pBatch);
               localStorage.setItem('als_active_batch_id', pBatch.id);
-              const pSku = skus.find(s => s.productId === p.id && s.packSize === activeSku?.packSize) || skus.find(s => s.productId === p.id);
+              const currentSizeNorm = normalizePackSize(activeSku?.packSize || '100 g');
+              const pSku =
+                skus.find(s => s.productId === p.id && normalizePackSize(s.packSize) === currentSizeNorm) ||
+                skus.find(s => s.productId === p.id && normalizePackSize(s.packSize) === '100g') ||
+                skus.find(s => s.productId === p.id);
               if (pSku) {
                 setActiveSku(pSku);
                 localStorage.setItem('als_active_sku_id', pSku.id);
-                const pType = localStorage.getItem('als_active_pack_type') || pSku.packType || activeTemplate?.packTypeScope || 'flat_pouch';
+                const pType = localStorage.getItem('als_active_pack_type') || 'flat_pouch';
                 const resolved = resolveLayout(p.id, pSku.packSize, pType, templates, packProfiles);
                 setActiveTemplate(resolved.template);
+                localStorage.setItem('als_active_template_id', resolved.template.id);
               }
             }}
             onSelectSku={s => {
@@ -1091,9 +1168,10 @@ export default function App() {
               if (p) {
                 setActiveProduct(p);
                 localStorage.setItem('als_active_product_id', p.id);
-                const pType = localStorage.getItem('als_active_pack_type') || s.packType || activeTemplate?.packTypeScope || 'flat_pouch';
+                const pType = localStorage.getItem('als_active_pack_type') || 'flat_pouch';
                 const resolved = resolveLayout(p.id, s.packSize, pType, templates, packProfiles);
                 setActiveTemplate(resolved.template);
+                localStorage.setItem('als_active_template_id', resolved.template.id);
               }
             }}
             onSaveTemplate={handleSaveTemplate}
@@ -1109,11 +1187,14 @@ export default function App() {
 
         {currentRoute === 'print' && (() => {
           const printBatch = activeBatch || batches[0];
-          const printAlloc = (printAllocId ? printBatch?.allocations.find(a => a.id === printAllocId) : null) || printBatch?.allocations[0];
+          const preferredSizeNorm = normalizePackSize(activeSku?.packSize || '100 g');
+          const printAlloc =
+            (printAllocId ? printBatch?.allocations.find(a => a.id === printAllocId) : null) ||
+            printBatch?.allocations.find(a => normalizePackSize(a.packSize) === preferredSizeNorm) ||
+            printBatch?.allocations[0];
           const printPackSize = printAlloc?.packSize || activeSku?.packSize || '100 g';
           const printProductId = printBatch?.productId || activeProduct?.id || '';
-          const printAllocSku = skus.find(s => s.id === printAlloc?.skuId) || skus.find(s => s.productId === printProductId && normalizePackSize(s.packSize) === normalizePackSize(printPackSize));
-          const printPackType = activeTemplate?.packTypeScope || printAllocSku?.packType || activeSku?.packType || 'standup_pouch';
+          const printPackType = localStorage.getItem('als_active_pack_type') || 'flat_pouch';
           const resolvedPrintTmpl = resolveLayout(printProductId, printPackSize, printPackType, templates, packProfiles).template;
           return (
             <PrintView
@@ -1124,7 +1205,7 @@ export default function App() {
               skus={skus}
               templates={templates}
               packProfiles={packProfiles}
-              template={activeTemplate || resolvedPrintTmpl || templates[0]}
+              template={resolvedPrintTmpl || activeTemplate || templates[0]}
               machine={activeMachine || machines[0]}
               packProfile={activePackProfile || packProfiles[0]}
               reprintJob={reprintJob}
@@ -1133,6 +1214,7 @@ export default function App() {
               onUpdateTemplate={t => {
                 setActiveTemplate(t);
                 db.templates.put(t);
+                saveUniversalSnapshot().catch(console.error);
               }}
               onUpdateBatch={handleUpdateBatch}
             />

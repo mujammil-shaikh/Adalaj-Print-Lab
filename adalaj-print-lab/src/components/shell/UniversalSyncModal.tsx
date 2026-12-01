@@ -25,6 +25,12 @@ import {
   generateUniversalSyncString, 
   parseUniversalSyncString 
 } from '../../services/db';
+import {
+  subscribeServerSyncStatus,
+  pullSnapshotFromServer,
+  pushSnapshotToServer,
+  type ServerSyncStatus
+} from '../../services/serverSync';
 import { renderBarcodeSvgString } from '../../services/printTransform';
 
 interface UniversalSyncModalProps {
@@ -45,6 +51,43 @@ export const UniversalSyncModal: React.FC<UniversalSyncModalProps> = ({
   const [lastSavedTime, setLastSavedTime] = useState<string>('Just now');
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [cloudStatus, setCloudStatus] = useState<ServerSyncStatus>({ state: 'idle', revision: 0, lastSyncedAt: null });
+
+  useEffect(() => {
+    return subscribeServerSyncStatus(setCloudStatus);
+  }, []);
+
+  const handleForcePullFromServer = async () => {
+    try {
+      setIsProcessing(true);
+      const res = await pullSnapshotFromServer(
+        (snap) => restoreFromUniversalSnapshot(snap, { skipServerPush: true }),
+        () => saveUniversalSnapshot({ skipServerPush: true }),
+        { forceApply: true }
+      );
+      onDataRestored();
+      setStatusMessage(`✓ Pulled latest state from Cloud Server (Revision #${res.revision})`);
+    } catch (err: any) {
+      setStatusMessage(`❌ Pull error: ${err.message}`);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleForcePushToServer = async () => {
+    try {
+      setIsProcessing(true);
+      const snapshot = await saveUniversalSnapshot({ skipServerPush: true });
+      if (!snapshot) throw new Error('Failed to snapshot local database');
+      const res = await pushSnapshotToServer(snapshot);
+      if (!res.ok) throw new Error('Server push failed');
+      setStatusMessage(`✓ Saved & pushed to Cloud Server (Revision #${res.revision})`);
+    } catch (err: any) {
+      setStatusMessage(`❌ Push error: ${err.message}`);
+    } finally {
+      setIsProcessing(false);
+    }
+  };
 
   useEffect(() => {
     if (isOpen) {
@@ -52,7 +95,7 @@ export const UniversalSyncModal: React.FC<UniversalSyncModalProps> = ({
       if (savedTime) {
         setLastSavedTime(new Date(savedTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
       }
-      saveUniversalSnapshot().then(snapshot => {
+      saveUniversalSnapshot({ skipServerPush: true }).then(snapshot => {
         if (snapshot) {
           const syncStr = generateUniversalSyncString(snapshot);
           setShareUrl(`${window.location.origin}${window.location.pathname}#sync=${syncStr}`);
@@ -187,15 +230,40 @@ export const UniversalSyncModal: React.FC<UniversalSyncModalProps> = ({
 
         {/* Content */}
         <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
-          {/* Dual-Layer Storage Status Banner */}
-          <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/30 flex items-center justify-between text-xs">
-            <div className="flex items-center gap-2 text-emerald-300 font-medium">
-              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span>100% Reload Safe: IndexedDB + LocalStorage Snapshot Mirror</span>
+          {/* Cloud Server Sync Live Banner */}
+          <div className="p-3.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-emerald-300 font-semibold">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  Automatic Cloud Server Sync (Live Across All Browsers & Devices)
+                </span>
+              </div>
+              <span className="text-[11px] font-mono text-emerald-400 shrink-0">
+                Rev #{cloudStatus.revision || 1} • {cloudStatus.lastSyncedAt ? new Date(cloudStatus.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : lastSavedTime}
+              </span>
             </div>
-            <span className="text-[11px] font-mono text-emerald-400/80">
-              Saved: {lastSavedTime}
-            </span>
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-emerald-500/20">
+              <span className="text-[11px] text-emerald-200/70">
+                Any change you save automatically syncs to the cloud server and updates other open browsers within seconds.
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={handleForcePullFromServer}
+                  disabled={isProcessing}
+                  className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-emerald-300 border border-emerald-500/40 font-semibold text-[11px] cursor-pointer"
+                >
+                  Pull Server
+                </button>
+                <button
+                  onClick={handleForcePushToServer}
+                  disabled={isProcessing}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] cursor-pointer"
+                >
+                  Push Now
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Action 1: Universal 1-Click Share Link */}

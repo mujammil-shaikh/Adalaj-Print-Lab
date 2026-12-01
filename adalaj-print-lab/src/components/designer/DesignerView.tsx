@@ -115,7 +115,7 @@ interface DesignerViewProps {
   onSavePackDefault?: (t: Template, packSize: string, packType?: string, currentProductId?: string) => Promise<void>;
   onSaveSkuOverride?: (t: Template, productId: string, productName: string, packSize: string, packType?: string) => Promise<void>;
   onRevertSkuOverride?: (productId: string, packSize: string, packType?: string) => Promise<void>;
-  onTemplateChange?: (t: Template) => void;
+  onTemplateChange?: (t: Template, skipPersist?: boolean) => void;
   onUpdateBatch?: (b: Batch) => Promise<void> | void;
   onUpdateSku?: (s: SKU) => Promise<void> | void;
   onNavigateToPrint: () => void;
@@ -211,16 +211,21 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
 
   const previewSku = productSkus.find(s => s.id === previewSkuId) || productSkus[0] || activeSku;
 
-  // Track active packaging type (e.g. standup_pouch, flat_pouch, jar, bottle)
+  // Track active packaging type independently (default Flat Pouch; never reset when switching Product or Size)
   const [activePackagingType, setActivePackagingType] = useState<string>(() => {
-    return normalizePackType(previewSku.packType || initialTemplate.packTypeScope);
+    const saved = typeof window !== 'undefined' ? localStorage.getItem('als_active_pack_type') : null;
+    return normalizePackType(saved || initialTemplate.packTypeScope || 'flat_pouch');
   });
 
+  // Track remote cloud sync notifications so Designer refreshes live when another device/browser saves
+  const [remoteSyncCounter, setRemoteSyncCounter] = useState<number>(0);
   useEffect(() => {
-    if (previewSku.packType) {
-      setActivePackagingType(normalizePackType(previewSku.packType));
-    }
-  }, [previewSku.id, previewSku.packType]);
+    const handleRemoteApplied = () => {
+      setRemoteSyncCounter(c => c + 1);
+    };
+    window.addEventListener('als_remote_sync_applied', handleRemoteApplied);
+    return () => window.removeEventListener('als_remote_sync_applied', handleRemoteApplied);
+  }, []);
 
   // Resolve two-tier layout inheritance: SKU Override > Pack Default > Scratch Starter
   const currentLayoutInfo = useMemo(() => {
@@ -235,17 +240,17 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
 
   const selectedObject = template.objects.find(o => o.id === selectedObjectId);
 
-  // Track currently loaded product, pack size and packaging type
-  const activeProductAndPackRef = useRef<string>(`${activeProduct.id}_${previewSku.packSize}_${activePackagingType}`);
+  // Track currently loaded product, pack size, packaging type, and remote sync counter
+  const activeProductAndPackRef = useRef<string>(`${activeProduct.id}_${previewSku.packSize}_${activePackagingType}_0`);
 
-  // Synchronize template whenever product, pack size or packaging type changes
+  // Synchronize template whenever product, pack size, packaging type, or remote cloud sync changes
   useEffect(() => {
-    const key = `${activeProduct.id}_${previewSku.packSize}_${activePackagingType}`;
+    const key = `${activeProduct.id}_${previewSku.packSize}_${activePackagingType}_${remoteSyncCounter}`;
     const productOrPackChanged = activeProductAndPackRef.current !== key;
     activeProductAndPackRef.current = key;
 
-    // Only force resolve and replace template if the user switched product, SKU pack size, or packaging type!
-    // If they just saved (which updates templates prop), DO NOT wipe out the canvas template!
+    // Only force resolve and replace template if user switched filters OR another device pushed a cloud update!
+    // Never wipe out live edits on local auto-saves.
     if (productOrPackChanged) {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
@@ -258,13 +263,14 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
         templates && templates.length > 0 ? templates : [initialTemplate],
         packProfiles
       );
+      lastCommittedJsonRef.current = JSON.stringify(resolved.template);
       setTemplate(resolved.template);
       latestTemplateRef.current = resolved.template;
       setSelectedObjectId(resolved.template.objects[0]?.id || null);
       setHistory([]);
       setRedoStack([]);
     }
-  }, [activeProduct.id, previewSku.packSize, activePackagingType, templates]);
+  }, [activeProduct.id, previewSku.packSize, activePackagingType, remoteSyncCounter, templates]);
 
   // Synchronize Save Scope selection with layout inheritance source
   useEffect(() => {
@@ -277,19 +283,24 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
     }
   }, [currentLayoutInfo.source, previewSku.id, activeProduct.id]);
 
-  // Track latest template in ref for unmount flush
+  // Track latest template in ref for unmount flush & committed JSON for zero-noise dirty detection
   const latestTemplateRef = useRef(template);
   latestTemplateRef.current = template;
+  const lastCommittedJsonRef = useRef<string>(JSON.stringify(initialTemplate));
 
   const flushTemplateToStorage = useCallback(async (tmpl: Template) => {
     if (!tmpl || !tmpl.id) return;
+    if (JSON.stringify(tmpl) === lastCommittedJsonRef.current) return;
     try {
       const normSize = normalizePackSize(previewSku.packSize);
       const normType = normalizePackType(activePackagingType || tmpl.packTypeScope);
 
-      // SAFETY GUARD: Do NOT flush if this template was configured for a different pack size!
-      // This prevents the old template from overwriting the new pack size slot during transitions!
+      // SAFETY GUARD: Do NOT flush if this template was configured for a different pack size or pack type!
+      // This prevents the old template from overwriting the new scope slot during transitions!
       if (tmpl.packSizeScope && tmpl.packSizeScope !== normSize) {
+        return;
+      }
+      if (tmpl.packTypeScope && normalizePackType(tmpl.packTypeScope) !== normType) {
         return;
       }
 
@@ -304,11 +315,12 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
           tmplToSave = buildSkuOverrideTemplate(tmplToSave, activeProduct.id, activeProduct.name, previewSku.packSize, normType);
         }
       }
+      lastCommittedJsonRef.current = JSON.stringify(tmplToSave);
       await db.templates.put(tmplToSave);
       localStorage.setItem('als_active_template_id', tmplToSave.id);
       localStorage.setItem('als_active_template_draft', JSON.stringify(tmplToSave));
       localStorage.setItem(`als_draft_${tmplToSave.id}`, JSON.stringify(tmplToSave));
-      if (onTemplateChange) onTemplateChange(tmplToSave);
+      if (onTemplateChange) onTemplateChange(tmplToSave, true);
       await saveUniversalSnapshot();
     } catch (err) {
       console.error('Template flush error:', err);
@@ -318,38 +330,40 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
   const flushRef = useRef(flushTemplateToStorage);
   flushRef.current = flushTemplateToStorage;
 
-  // Immediate Synchronous Draft Persistence: sync to localStorage and memory on EVERY edit
+  // Immediate Synchronous Draft Persistence: sync to localStorage and memory ONLY when user edits template
   useEffect(() => {
     if (!template || !template.id) return;
+    if (JSON.stringify(template) === lastCommittedJsonRef.current) return;
     try {
       localStorage.setItem('als_active_template_draft', JSON.stringify(template));
       localStorage.setItem('als_active_template_id', template.id);
       localStorage.setItem(`als_draft_${template.id}`, JSON.stringify(template));
       if (onTemplateChange) {
-        onTemplateChange(template);
+        onTemplateChange(template, true);
       }
     } catch (e) {
       // quota or private mode fallback
     }
   }, [template, onTemplateChange]);
 
-  // Real-time Auto-Save with Explicit Scope Awareness & Dual-Layer Persistence
+  // Real-time Auto-Save ONLY when user modifies the template (never on mount or filter switch)
   useEffect(() => {
     if (!template || !template.id) return;
+    if (JSON.stringify(template) === lastCommittedJsonRef.current) return;
     if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
     autoSaveTimerRef.current = setTimeout(async () => {
       await flushRef.current(template);
       const now = new Date();
       const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       setAutoSaveStatus(`Auto-saved ${timeStr}`);
-    }, 200);
+    }, 250);
 
     return () => {
       if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
     };
   }, [template]);
 
-  // Handler for Packaging Type dropdown switch with instant flush of existing template
+  // Handler for Packaging Type dropdown switch with instant flush of pending edits
   const handlePackTypeChange = async (newType: string) => {
     const normType = normalizePackType(newType);
     if (normType === activePackagingType) return;
@@ -366,11 +380,6 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
     setActivePackagingType(normType);
     localStorage.setItem('als_active_pack_type', normType);
 
-    if (onUpdateSku && previewSku) {
-      const updatedSku: SKU = { ...previewSku, packType: normType };
-      onUpdateSku(updatedSku);
-    }
-
     const resolved = resolveLayout(
       activeProduct.id,
       previewSku.packSize,
@@ -378,12 +387,13 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
       templates && templates.length > 0 ? templates : [template],
       packProfiles
     );
+    lastCommittedJsonRef.current = JSON.stringify(resolved.template);
     setTemplate(resolved.template);
     latestTemplateRef.current = resolved.template;
     setSelectedObjectId(resolved.template.objects[0]?.id || null);
     setHistory([]);
     setRedoStack([]);
-    if (onTemplateChange) onTemplateChange(resolved.template);
+    if (onTemplateChange) onTemplateChange(resolved.template, true);
     setToastMessage(`Packaging type: ${formatPackTypeLabel(normType)} (${previewSku.packSize})`);
     setTimeout(() => setToastMessage(null), 2500);
   };
@@ -924,7 +934,7 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
         }
       }
 
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ immediate: true });
       setToastMessage(`✓ MFD updated to ${dmyMfd} across all pages`);
       setTimeout(() => setToastMessage(null), 2500);
     } catch (err) {
@@ -1023,7 +1033,7 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
         }
       }
 
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ immediate: true });
       setToastMessage(`✓ Best Before updated to ${dmyBb} across all pages`);
       setTimeout(() => setToastMessage(null), 2500);
     } catch (err) {
@@ -1037,7 +1047,7 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
       const updatedSku: SKU = { ...previewSku, mrp: newMrp };
       await db.skus.put(updatedSku);
       if (onUpdateSku) await onUpdateSku(updatedSku);
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ immediate: true });
       setToastMessage(`✓ MRP updated to ₹${newMrp} across all pages`);
       setTimeout(() => setToastMessage(null), 2500);
     } catch (err) {
@@ -1063,7 +1073,7 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
         await db.batches.delete(oldId);
         await db.batches.put(updatedBatch);
         if (onUpdateBatch) await onUpdateBatch(updatedBatch);
-        await saveUniversalSnapshot();
+        await saveUniversalSnapshot({ immediate: true });
         setToastMessage(`✓ Batch ID changed to ${trimmed}`);
         setTimeout(() => setToastMessage(null), 2500);
       }
@@ -1088,7 +1098,7 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
         await onSavePackDefault(template, targetPackSize, normType, activeProduct.id);
       } else {
         await db.templates.put(packTmpl);
-        await saveUniversalSnapshot();
+        await saveUniversalSnapshot({ immediate: true });
       }
       setToastMessage(`✓ Switched to Global (${targetPackSize} ${typeLabel}) Default`);
       setTimeout(() => setToastMessage(null), 3000);
@@ -1102,7 +1112,7 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
         await onSaveSkuOverride(template, activeProduct.id, activeProduct.name, targetPackSize, normType);
       } else {
         await db.templates.put(skuTmpl);
-        await saveUniversalSnapshot();
+        await saveUniversalSnapshot({ immediate: true });
       }
       setToastMessage(`✓ Switched to Individual (${activeProduct.shortCode} ${targetPackSize}) Override`);
       setTimeout(() => setToastMessage(null), 3000);
@@ -1508,19 +1518,20 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
       const normType = normalizePackType(activePackagingType);
       const packTmpl = buildPackDefaultTemplate(template, targetPackSize, normType);
       // Immediately set the local template state so canvas retains all edits
+      lastCommittedJsonRef.current = JSON.stringify(packTmpl);
       setTemplate(packTmpl);
       latestTemplateRef.current = packTmpl;
       setActiveSaveScope('global');
       setSelectedSaveTarget('pack_default');
       await db.templates.put(packTmpl);
       localStorage.setItem('als_active_template_id', packTmpl.id);
-      if (onTemplateChange) onTemplateChange(packTmpl);
+      if (onTemplateChange) onTemplateChange(packTmpl, true);
       if (onSavePackDefault) {
         await onSavePackDefault(packTmpl, targetPackSize, normType, activeProduct.id);
       } else {
         await onSaveTemplate(packTmpl, 'All SKUs of this pack size');
       }
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ immediate: true });
       setSaveStatus('saved');
       const typeLabel = formatPackTypeLabel(normType);
       setToastMessage(`✓ Saved as Global Default for all ${targetPackSize} ${typeLabel} packages!`);
@@ -1544,19 +1555,20 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
       const normType = normalizePackType(activePackagingType);
       const skuTmpl = buildSkuOverrideTemplate(template, activeProduct.id, activeProduct.name, targetPackSize, normType);
       // Immediately set the local template state so canvas retains all edits
+      lastCommittedJsonRef.current = JSON.stringify(skuTmpl);
       setTemplate(skuTmpl);
       latestTemplateRef.current = skuTmpl;
       setActiveSaveScope('individual');
       setSelectedSaveTarget('sku_override');
       await db.templates.put(skuTmpl);
       localStorage.setItem('als_active_template_id', skuTmpl.id);
-      if (onTemplateChange) onTemplateChange(skuTmpl);
+      if (onTemplateChange) onTemplateChange(skuTmpl, true);
       if (onSaveSkuOverride) {
         await onSaveSkuOverride(skuTmpl, activeProduct.id, activeProduct.name, targetPackSize, normType);
       } else {
         await onSaveTemplate(skuTmpl, 'This SKU');
       }
-      await saveUniversalSnapshot();
+      await saveUniversalSnapshot({ immediate: true });
       setSaveStatus('saved');
       const typeLabel = formatPackTypeLabel(normType);
       setToastMessage(`✓ Saved Custom Override for ${activeProduct.shortCode} (${targetPackSize} ${typeLabel})`);
@@ -1590,11 +1602,12 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
         t.skuOverrideKey !== `${activeProduct.id}_${norm}`
       );
       const resolved = resolveLayout(activeProduct.id, targetPackSize, normType, remainingTemplates, packProfiles);
+      lastCommittedJsonRef.current = JSON.stringify(resolved.template);
       setTemplate(resolved.template);
       latestTemplateRef.current = resolved.template;
       setActiveSaveScope('global');
       setSelectedSaveTarget('pack_default');
-      if (onTemplateChange) onTemplateChange(resolved.template);
+      if (onTemplateChange) onTemplateChange(resolved.template, true);
       setSelectedObjectId(resolved.template.objects[0]?.id || null);
       setHistory(h => [...h.slice(-24), JSON.parse(JSON.stringify(template))]);
       setRedoStack([]);
@@ -1924,19 +1937,22 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
                       await flushRef.current(latestTemplateRef.current);
                     }
                     onSelectProduct(p);
-                    const matchedSku = allSkus.find(s => s.productId === p.id && s.packSize === previewSku.packSize && normalizePackType(s.packType) === activePackagingType)
-                      || allSkus.find(s => s.productId === p.id && s.packSize === previewSku.packSize)
+                    const targetSizeNorm = normalizePackSize(previewSku.packSize);
+                    const matchedSku = allSkus.find(s => s.productId === p.id && normalizePackSize(s.packSize) === targetSizeNorm)
+                      || allSkus.find(s => s.productId === p.id && normalizePackSize(s.packSize) === '100g')
                       || allSkus.find(s => s.productId === p.id);
                     if (matchedSku) {
                       setPreviewSkuId(matchedSku.id);
+                      localStorage.setItem('als_active_sku_id', matchedSku.id);
                       if (onSelectSku) onSelectSku(matchedSku);
                       const resolved = resolveLayout(p.id, matchedSku.packSize, activePackagingType, templates && templates.length > 0 ? templates : [template], packProfiles);
+                      lastCommittedJsonRef.current = JSON.stringify(resolved.template);
                       setTemplate(resolved.template);
                       latestTemplateRef.current = resolved.template;
                       setSelectedObjectId(resolved.template.objects[0]?.id || null);
                       setHistory([]);
                       setRedoStack([]);
-                      if (onTemplateChange) onTemplateChange(resolved.template);
+                      if (onTemplateChange) onTemplateChange(resolved.template, true);
                     }
                   }
                 }}
@@ -1970,17 +1986,16 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
                     await flushRef.current(latestTemplateRef.current);
                   }
                   setPreviewSkuId(s.id);
-                  const targetPackType = s.packType ? normalizePackType(s.packType) : activePackagingType;
-                  setActivePackagingType(targetPackType);
-                  localStorage.setItem('als_active_pack_type', targetPackType);
+                  localStorage.setItem('als_active_sku_id', s.id);
                   if (onSelectSku) onSelectSku(s);
-                  const resolved = resolveLayout(activeProduct.id, s.packSize, targetPackType, templates && templates.length > 0 ? templates : [template], packProfiles);
+                  const resolved = resolveLayout(activeProduct.id, s.packSize, activePackagingType, templates && templates.length > 0 ? templates : [template], packProfiles);
+                  lastCommittedJsonRef.current = JSON.stringify(resolved.template);
                   setTemplate(resolved.template);
                   latestTemplateRef.current = resolved.template;
                   setSelectedObjectId(resolved.template.objects[0]?.id || null);
                   setHistory([]);
                   setRedoStack([]);
-                  if (onTemplateChange) onTemplateChange(resolved.template);
+                  if (onTemplateChange) onTemplateChange(resolved.template, true);
                 }
               }}
               className="bg-transparent font-mono font-bold text-amber-400 focus:outline-hidden cursor-pointer text-xs max-w-[100px] truncate"
@@ -4877,17 +4892,16 @@ export const DesignerView: React.FC<DesignerViewProps> = ({
                   await flushRef.current(latestTemplateRef.current);
                 }
                 setPreviewSkuId(s.id);
-                const targetPackType = s.packType ? normalizePackType(s.packType) : activePackagingType;
-                setActivePackagingType(targetPackType);
-                localStorage.setItem('als_active_pack_type', targetPackType);
+                localStorage.setItem('als_active_sku_id', s.id);
                 if (onSelectSku) onSelectSku(s);
-                const resolved = resolveLayout(activeProduct.id, s.packSize, targetPackType, templates && templates.length > 0 ? templates : [template], packProfiles);
+                const resolved = resolveLayout(activeProduct.id, s.packSize, activePackagingType, templates && templates.length > 0 ? templates : [template], packProfiles);
+                lastCommittedJsonRef.current = JSON.stringify(resolved.template);
                 setTemplate(resolved.template);
                 latestTemplateRef.current = resolved.template;
                 setSelectedObjectId(resolved.template.objects[0]?.id || null);
                 setHistory([]);
                 setRedoStack([]);
-                if (onTemplateChange) onTemplateChange(resolved.template);
+                if (onTemplateChange) onTemplateChange(resolved.template, true);
               }
             }}
             className="bg-zinc-950 border border-zinc-700 rounded px-2 py-0.5 text-xs text-amber-400 font-mono font-bold focus:outline-hidden cursor-pointer"

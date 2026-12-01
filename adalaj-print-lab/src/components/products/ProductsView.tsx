@@ -99,7 +99,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   // Edit SKU Modal State
   const [editingSku, setEditingSku] = useState<SKU | null>(null);
   const [editSkuPackSize, setEditSkuPackSize] = useState('');
-  const [editSkuPackType, setEditSkuPackType] = useState('Stand-up Pouch');
+  const [editSkuPackType, setEditSkuPackType] = useState('Flat Pouch');
   const [editSkuNetGrams, setEditSkuNetGrams] = useState<number>(100);
   const [editSkuUnit, setEditSkuUnit] = useState('g');
   const [editSkuMrp, setEditSkuMrp] = useState<string>('');
@@ -119,7 +119,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   // New SKU Form State
   const [newSkuProductId, setNewSkuProductId] = useState(products[0]?.id || '');
   const [newSkuPackSize, setNewSkuPackSize] = useState('250 g');
-  const [newSkuPackType, setNewSkuPackType] = useState('Stand-up Pouch');
+  const [newSkuPackType, setNewSkuPackType] = useState('Flat Pouch');
   const [newSkuNetGrams, setNewSkuNetGrams] = useState<number>(250);
   const [newSkuUnit, setNewSkuUnit] = useState('g');
   const [newSkuMrp, setNewSkuMrp] = useState<string>('110');

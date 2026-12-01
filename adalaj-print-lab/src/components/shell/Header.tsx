@@ -4,7 +4,7 @@
  * Simple/Advanced mode toggle, AI copilot trigger, and utilities
  */
 
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Home, 
   Package, 
@@ -19,10 +19,13 @@ import {
   Moon, 
   HelpCircle,
   Sliders,
-  Cloud
+  Cloud,
+  RefreshCw,
+  CloudOff
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { Batch, Product, MachineProfile } from '../../types';
+import { subscribeServerSyncStatus, type ServerSyncStatus } from '../../services/serverSync';
 
 interface HeaderProps {
   currentRoute: string;
@@ -61,6 +64,12 @@ export const Header: React.FC<HeaderProps> = ({
   onStartTour,
   onOpenSyncModal
 }) => {
+  const [cloudStatus, setCloudStatus] = useState<ServerSyncStatus>({ state: 'idle', revision: 0, lastSyncedAt: null });
+
+  useEffect(() => {
+    return subscribeServerSyncStatus(setCloudStatus);
+  }, []);
+
   const navItems = [
     { id: 'home', label: 'Home', icon: Home, shortcut: 'Alt+1' },
     { id: 'products', label: 'Products', icon: Package, shortcut: 'Alt+2' },
@@ -178,11 +187,31 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Universal Cloud Sync Trigger */}
         <button
           onClick={onOpenSyncModal}
-          className="flex items-center gap-1 px-2 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-emerald-400 hover:border-emerald-500/40 transition-colors cursor-pointer"
-          title="Universal Persistence & Device Sync"
+          className={`flex items-center gap-1 px-2 py-1.5 rounded-lg bg-zinc-900 border text-xs transition-colors cursor-pointer ${
+            cloudStatus.state === 'syncing'
+              ? 'border-amber-500/50 text-amber-300'
+              : cloudStatus.state === 'offline' || cloudStatus.state === 'error'
+              ? 'border-rose-500/40 text-rose-300'
+              : 'border-zinc-800 text-zinc-300 hover:bg-zinc-800 hover:text-emerald-400 hover:border-emerald-500/40'
+          }`}
+          title={
+            cloudStatus.state === 'syncing'
+              ? 'Syncing changes to Cloud Server...'
+              : cloudStatus.state === 'offline' || cloudStatus.state === 'error'
+              ? `Cloud Sync: ${cloudStatus.errorMessage || 'Offline'}`
+              : `Live Cloud Sync Active (Rev #${cloudStatus.revision})`
+          }
         >
-          <Cloud className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="hidden lg:inline text-[11px] font-semibold">Sync</span>
+          {cloudStatus.state === 'syncing' ? (
+            <RefreshCw className="w-3.5 h-3.5 text-amber-400 animate-spin" />
+          ) : cloudStatus.state === 'offline' || cloudStatus.state === 'error' ? (
+            <CloudOff className="w-3.5 h-3.5 text-rose-400" />
+          ) : (
+            <Cloud className="w-3.5 h-3.5 text-emerald-400" />
+          )}
+          <span className="hidden lg:inline text-[11px] font-semibold">
+            {cloudStatus.state === 'syncing' ? 'Syncing' : cloudStatus.state === 'offline' ? 'Offline' : 'Synced'}
+          </span>
         </button>
 
         {/* Command Palette Trigger */}

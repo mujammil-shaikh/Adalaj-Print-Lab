@@ -214,60 +214,46 @@ export const PrintView: React.FC<PrintViewProps> = ({
     }
   }, [initialAllocId]);
 
-  // Synchronize selection safely without infinite loops
+  // Synchronize selection safely without infinite loops; preserve currently selected pack size when switching batches
   useEffect(() => {
     if (currentBatch && (!selectedAllocId || !currentBatch.allocations.some(a => a.id === selectedAllocId))) {
       if (currentBatch.allocations.length > 0) {
-        setSelectedAllocId(currentBatch.allocations[0].id);
+        const prevAlloc = batches.flatMap(b => b.allocations).find(a => a.id === selectedAllocId);
+        const preferredSizeNorm = prevAlloc ? normalizePackSize(prevAlloc.packSize) : '100g';
+        const matchedAlloc =
+          currentBatch.allocations.find(a => normalizePackSize(a.packSize) === preferredSizeNorm) ||
+          currentBatch.allocations.find(a => normalizePackSize(a.packSize) === '100g') ||
+          currentBatch.allocations[0];
+        setSelectedAllocId(matchedAlloc.id);
       }
     }
-  }, [currentBatch, selectedAllocId]);
+  }, [currentBatch, selectedAllocId, batches]);
 
-  // Active packaging type for current print session
+  // Active packaging type for current print session (sticky filter; never overwritten when switching batch/size)
   const [activePackType, setActivePackType] = useState<string>(() => {
-    return normalizePackType(template?.packTypeScope || 'standup_pouch');
+    const saved = typeof window !== 'undefined' ? localStorage.getItem('als_active_pack_type') : null;
+    return normalizePackType(saved || 'flat_pouch');
   });
-
-  // Keep activePackType in sync if user selected a different allocation or if template prop changes
-  useEffect(() => {
-    if (template?.packTypeScope) {
-      setActivePackType(normalizePackType(template.packTypeScope));
-    } else if (currentAlloc) {
-      const allocSku = skus.find(s => s.id === currentAlloc.skuId) || skus.find(s => s.productId === currentProduct?.id && normalizePackSize(s.packSize) === normalizePackSize(currentAlloc.packSize));
-      if (allocSku?.packType) {
-        setActivePackType(normalizePackType(allocSku.packType));
-      }
-    }
-  }, [template?.id, template?.packTypeScope, currentAlloc?.id, currentAlloc?.packSize, currentProduct?.id, skus]);
 
   // Dynamically resolve template for exact selected allocation and packaging type (WF-002, PR-08) or immutable reprint snapshot (HIST-02)
   const activeTemplate = useMemo(() => {
     if (reprintJob?.templateSnapshot) return reprintJob.templateSnapshot;
     if (!currentProduct || !currentAlloc) return template;
 
-    const normAllocSize = normalizePackSize(currentAlloc.packSize);
     const normType = normalizePackType(activePackType);
 
-    // If template passed in as prop directly matches current product/alloc pack size and active packaging type, use it directly!
-    // (Crucial for seamless Designer -> Print transitions with live custom overrides)
-    if (
-      template &&
-      template.packSizeScope === normAllocSize &&
-      (normalizePackType(template.packTypeScope) === normType || (!template.packTypeScope && normType === 'standup_pouch'))
-    ) {
-      return template;
+    if (templates && templates.length > 0) {
+      const resolved = resolveLayout(
+        currentProduct.id,
+        currentAlloc.packSize,
+        normType,
+        templates,
+        packProfiles || [packProfile]
+      );
+      if (resolved.template) return resolved.template;
     }
 
-    if (!templates || templates.length === 0) return template;
-
-    const resolved = resolveLayout(
-      currentProduct.id,
-      currentAlloc.packSize,
-      normType,
-      templates,
-      packProfiles || [packProfile]
-    );
-    return resolved.template || template;
+    return template;
   }, [reprintJob, currentProduct?.id, currentAlloc?.packSize, activePackType, templates, packProfiles, template, packProfile]);
 
   // Derived values memoized with self-healing calibrated MRP/Date/Batch (P0-03, PR-09)
@@ -1192,7 +1178,11 @@ export const PrintView: React.FC<PrintViewProps> = ({
                   name="printPackType"
                   aria-label="Packaging Type for Print"
                   value={activePackType}
-                  onChange={e => setActivePackType(normalizePackType(e.target.value))}
+                  onChange={e => {
+                    const norm = normalizePackType(e.target.value);
+                    setActivePackType(norm);
+                    localStorage.setItem('als_active_pack_type', norm);
+                  }}
                   className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-1.5 text-cyan-300 font-medium text-xs focus:outline-hidden cursor-pointer"
                 >
                   {STANDARD_PACKAGING_TYPES.map(pt => (

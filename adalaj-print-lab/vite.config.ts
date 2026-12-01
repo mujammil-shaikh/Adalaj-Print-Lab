@@ -1,14 +1,33 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import dotenv from 'dotenv';
 import path from 'path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+function localServerSyncDevPlugin(): Plugin {
+  return {
+    name: 'adalaj-local-server-sync-api',
+    configureServer(server) {
+      dotenv.config({ path: path.resolve(import.meta.dirname, '.env.local') });
+      server.middlewares.use('/api/sync', async (req, res, next) => {
+        try {
+          const mod = await server.ssrLoadModule('/api/sync.ts');
+          await mod.handleSyncRequest(req, res);
+        } catch (err) {
+          next(err);
+        }
+      });
+    }
+  };
+}
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      localServerSyncDevPlugin(),
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
@@ -45,7 +64,14 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024
+          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          navigateFallbackDenylist: [/^\/api\//],
+          runtimeCaching: [
+            {
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              handler: 'NetworkOnly'
+            }
+          ]
         },
         devOptions: {
           enabled: true,

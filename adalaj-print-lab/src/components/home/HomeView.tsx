@@ -85,13 +85,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const currentProduct = products.find(p => p.id === selectedProductId) || activeProduct || products.find(p => p.id === currentBatch?.productId) || products[0];
 
-  // Synchronize preview SKU to current product (WF-004)
+  // Synchronize preview SKU to current product while preserving currently selected pack size (WF-004)
   useEffect(() => {
     if (currentProduct) {
       const productSkus = skus.filter(s => s.productId === currentProduct.id && s.enabled);
       if (productSkus.length > 0 && !productSkus.some(s => s.id === selectedPreviewSkuId)) {
-        const defaultSku = productSkus.find(s => s.packSize === '100 g') || productSkus[0];
-        setSelectedPreviewSkuId(defaultSku.id);
+        const prevSku = skus.find(s => s.id === selectedPreviewSkuId);
+        const preferredSize = prevSku ? prevSku.packSize.toLowerCase().replace(/\s+/g, '') : '100g';
+        const matchedSku =
+          productSkus.find(s => s.packSize.toLowerCase().replace(/\s+/g, '') === preferredSize) ||
+          productSkus.find(s => s.packSize === '100 g') ||
+          productSkus[0];
+        setSelectedPreviewSkuId(matchedSku.id);
       }
     }
   }, [currentProduct?.id, skus, selectedPreviewSkuId]);
@@ -226,12 +231,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
   // Resolve truthful layout matching Pack View Designer ground-truth
   const effectiveTemplate = useMemo(() => {
     if (currentProduct && activeSku && templates && templates.length > 0) {
-      const packType = activeSku.packType || template?.packTypeScope || 'standup_pouch';
+      const packType = (typeof window !== 'undefined' && localStorage.getItem('als_active_pack_type')) || 'flat_pouch';
       const resolved = resolveLayout(currentProduct.id, activeSku.packSize, packType, templates, packProfiles);
       return resolved.template;
     }
     return template;
-  }, [currentProduct?.id, activeSku?.packSize, activeSku?.packType, templates, packProfiles, template]);
+  }, [currentProduct?.id, activeSku?.packSize, templates, packProfiles, template]);
 
   // Update canvas/raster preview
   useEffect(() => {
