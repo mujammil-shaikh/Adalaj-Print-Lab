@@ -44,6 +44,7 @@ import {
   STANDARD_PACKAGING_TYPES 
 } from '../../services/layoutRegistry';
 import { createImmutablePrintJobSnapshot, runPreflightCheck } from '../../domain/printJob';
+import { resolveEffectiveAllocationMrp } from '../../domain/batchCommands';
 import { db, saveUniversalSnapshot } from '../../services/db';
 import { parseDateInput, formatCalendarDateDMY, formatCalendarDateISO, calculateBestBeforeDate } from '../../domain/dates';
 
@@ -235,12 +236,21 @@ export const PrintView: React.FC<PrintViewProps> = ({
     return normalizePackType(saved || 'flat_pouch');
   });
 
-  // Dynamically resolve template for exact selected allocation and packaging type (WF-002, PR-08) or immutable reprint snapshot (HIST-02)
-  const activeTemplate = useMemo(() => {
-    if (reprintJob?.templateSnapshot) return reprintJob.templateSnapshot;
-    if (!currentProduct || !currentAlloc) return template;
+  // Dynamically resolve template + pack profile for exact selected allocation and packaging type (WF-002, PR-08) or immutable reprint snapshot (HIST-02)
+  const resolveProfileForPackSize = useCallback((packSizeStr?: string): PackProfile => {
+    if (!packSizeStr || !packProfiles || packProfiles.length === 0) return packProfile;
+    const norm = normalizePackSize(packSizeStr);
+    return packProfiles.find(p => normalizePackSize(p.name) === norm) || packProfile;
+  }, [packProfiles, packProfile]);
+
+  const resolvedLayout = useMemo(() => {
+    if (reprintJob?.templateSnapshot) {
+      return { template: reprintJob.templateSnapshot, packProfile: resolveProfileForPackSize(reprintJob.valuesSnapshot?.pack_size || currentAlloc?.packSize) };
+    }
+    if (!currentProduct || !currentAlloc) return { template, packProfile };
 
     const normType = normalizePackType(activePackType);
+    const matchedProfile = resolveProfileForPackSize(currentAlloc.packSize);
 
     if (templates && templates.length > 0) {
       const resolved = resolveLayout(
@@ -250,32 +260,42 @@ export const PrintView: React.FC<PrintViewProps> = ({
         templates,
         packProfiles || [packProfile]
       );
-      if (resolved.template) return resolved.template;
+      if (resolved.template) {
+        return {
+          template: resolved.template,
+          packProfile: matchedProfile,
+        };
+      }
     }
 
-    return template;
-  }, [reprintJob, currentProduct?.id, currentAlloc?.packSize, activePackType, templates, packProfiles, template, packProfile]);
+    return { template, packProfile: matchedProfile };
+  }, [reprintJob, currentProduct?.id, currentAlloc?.packSize, activePackType, templates, packProfiles, template, packProfile, resolveProfileForPackSize]);
 
-  // Derived values memoized with self-healing calibrated MRP/Date/Batch (P0-03, PR-09)
-  const values = useMemo<Record<string, string>>(() => {
-    if (reprintJob?.valuesSnapshot) return { ...reprintJob.valuesSnapshot };
-    const matchedSku = currentAlloc ? skus.find(s => s.productId === currentProduct?.id && s.packSize.toLowerCase() === currentAlloc.packSize.toLowerCase()) : null;
-    let effectiveMrp = currentAlloc?.mrpSnapshot || matchedSku?.mrp;
+  const activeTemplate = resolvedLayout.template;
+  const activePackProfile = resolvedLayout.packProfile;
+
+  // Build live token values for any allocation: defaults to Product SKU MRP unless allocation has a 1-time override
+  const buildValuesForAllocation = useCallback((alloc: BatchAllocation | null | undefined): Record<string, string> => {
+    const resolved = alloc
+      ? resolveEffectiveAllocationMrp(alloc, skus, currentProduct?.id)
+      : { mrp: undefined, ratePerGm: undefined, isOverride: false, matchedSku: undefined };
+    const matchedSku = resolved.matchedSku || (alloc ? skus.find(s => s.productId === currentProduct?.id && s.packSize.toLowerCase() === alloc.packSize.toLowerCase()) : undefined);
+    let effectiveMrp = resolved.mrp;
 
     // Self-heal standard product MRPs if missing in DB to prevent unexpected "[Needs MRP]"
     if (!effectiveMrp || effectiveMrp <= 0) {
       if (currentProduct?.shortCode === 'ADRC') {
-        effectiveMrp = (currentAlloc?.packSize === '500 g') ? 305 : (currentAlloc?.packSize === '200 g') ? 125 : 65;
+        effectiveMrp = (alloc?.packSize === '500 g') ? 305 : (alloc?.packSize === '200 g') ? 125 : 65;
       } else if (currentProduct?.shortCode === 'ADTP') {
-        effectiveMrp = (currentAlloc?.packSize === '500 g') ? 230 : 50;
+        effectiveMrp = (alloc?.packSize === '500 g') ? 230 : 50;
       } else if (currentProduct?.shortCode === 'ADCP') {
-        effectiveMrp = (currentAlloc?.packSize === '500 g') ? 210 : 45;
+        effectiveMrp = (alloc?.packSize === '500 g') ? 210 : 45;
       } else if (currentProduct?.shortCode === 'ADGM') {
-        effectiveMrp = (currentAlloc?.packSize === '500 g') ? 380 : 85;
+        effectiveMrp = (alloc?.packSize === '500 g') ? 380 : 85;
       } else if (currentProduct?.shortCode === 'ADKC') {
-        effectiveMrp = (currentAlloc?.packSize === '500 g') ? 340 : 75;
+        effectiveMrp = (alloc?.packSize === '500 g') ? 340 : 75;
       } else {
-        effectiveMrp = (currentAlloc?.packSize === '500 g') ? 300 : 60;
+        effectiveMrp = (alloc?.packSize === '500 g') ? 300 : 60;
       }
 
       if (matchedSku && effectiveMrp) {
@@ -285,16 +305,19 @@ export const PrintView: React.FC<PrintViewProps> = ({
 
     const mrpVal = (typeof effectiveMrp === 'number' && effectiveMrp > 0) ? `₹${effectiveMrp}` : '[Needs MRP]';
 
-    const netGrams = currentAlloc?.packSize.includes('kg')
-      ? parseFloat(currentAlloc.packSize) * 1000
-      : parseFloat(currentAlloc?.packSize || '100');
+    const netGrams = alloc?.packSize.includes('kg')
+      ? parseFloat(alloc.packSize) * 1000
+      : parseFloat(alloc?.packSize || '100');
 
-    const rateVal = (typeof effectiveMrp === 'number' && effectiveMrp > 0 && netGrams > 0)
+    const computedRate = (typeof effectiveMrp === 'number' && effectiveMrp > 0 && netGrams > 0)
       ? `₹${(effectiveMrp / netGrams).toFixed(2)}`
       : '[Needs Rate]';
+    const rateVal = resolved.ratePerGm && resolved.ratePerGm > 0
+      ? `₹${resolved.ratePerGm.toFixed(2)}`
+      : computedRate;
 
-    let allocMfd = currentAlloc?.mfd || '';
-    let allocBb = currentAlloc?.bestBefore || '';
+    let allocMfd = alloc?.mfd || '';
+    let allocBb = alloc?.bestBefore || '';
     if (!allocMfd && currentBatch?.lotDate) {
       try {
         const cal = parseDateInput(currentBatch.lotDate);
@@ -309,7 +332,7 @@ export const PrintView: React.FC<PrintViewProps> = ({
     if (!allocBb) {
       try {
         const cal = parseDateInput(allocMfd);
-        const shelfLife = currentProduct?.defaultShelfLifeMonths || 12;
+        const shelfLife = matchedSku?.shelfLifeOverrideMonths || currentProduct?.defaultShelfLifeMonths || 12;
         allocBb = formatCalendarDateDMY(calculateBestBeforeDate(cal, shelfLife));
       } catch {
         allocBb = '[Needs Expiry]';
@@ -319,36 +342,31 @@ export const PrintView: React.FC<PrintViewProps> = ({
     return {
       mrp: mrpVal,
       batch: currentBatch?.id || '[No Batch]',
-      net_wt: currentAlloc?.packSize ? currentAlloc.packSize.toUpperCase() : '[Needs Net Wt]',
+      net_wt: alloc?.packSize ? alloc.packSize.toUpperCase() : '[Needs Net Wt]',
       mfd: allocMfd,
       best_before: allocBb,
-      rate_per_gm: (currentAlloc?.ratePerGmSnapshot && currentAlloc.ratePerGmSnapshot > 0)
-        ? `₹${currentAlloc.ratePerGmSnapshot.toFixed(2)}`
-        : rateVal,
+      rate_per_gm: rateVal,
       product: currentProduct?.name || '[No Product]',
       brand: 'ADALAJ',
-      pack_size: currentAlloc?.packSize || ''
+      pack_size: alloc?.packSize || ''
     };
+  }, [currentBatch?.id, currentBatch?.lotDate, currentProduct?.id, currentProduct?.shortCode, currentProduct?.name, currentProduct?.defaultShelfLifeMonths, skus]);
+
+  // Derived values memoized with Product-default MRP / 1-time batch override (P0-03, PR-09)
+  const values = useMemo<Record<string, string>>(() => {
+    if (reprintJob?.valuesSnapshot) return { ...reprintJob.valuesSnapshot };
+    return buildValuesForAllocation(currentAlloc);
   }, [
     reprintJob,
-    currentAlloc?.id,
-    currentAlloc?.mrpSnapshot,
-    currentAlloc?.packSize,
-    currentAlloc?.mfd,
-    currentAlloc?.bestBefore,
-    currentAlloc?.ratePerGmSnapshot,
-    currentBatch?.id,
-    currentProduct?.id,
-    currentProduct?.shortCode,
-    currentProduct?.name,
-    skus
+    currentAlloc,
+    buildValuesForAllocation
   ]);
 
   // Active Printhead Band (12.5, 12.7, 21.1, 25.0 mm, or machine default)
   const currentBandMm = activeTemplate.customBandMm || machine.printBandMm || 12.5;
 
   // Active Travel Length (custom e.g. 20, 25, 35, 45, 55 mm or pack profile default)
-  const currentLengthMm = activeTemplate.customLengthMm || packProfile.printWindowLengthMm || (activeTemplate.travel === 'Vertical' ? 35.0 : 45.0);
+  const currentLengthMm = activeTemplate.customLengthMm || activePackProfile.printWindowLengthMm || (activeTemplate.travel === 'Vertical' ? 35.0 : 45.0);
 
   // Physical millimeter bounds for preview
   const previewWidthMm = activeTemplate.travel === 'Vertical' ? currentBandMm : currentLengthMm;
@@ -362,7 +380,7 @@ export const PrintView: React.FC<PrintViewProps> = ({
   const [exportOrientation, setExportOrientation] = useState<'1to1' | 'rotate90' | 'rotate180' | 'rotate270'>(
     activeTemplate.customDownloadOrientation || '1to1'
   );
-  const [exportQuality, setExportQuality] = useState<'1x' | '2x' | '4x'>('2x');
+  const [exportQuality, setExportQuality] = useState<'1x' | '2x' | '4x'>('1x');
   const [contentScale, setContentScale] = useState<number>(1.0); // 100% design scale on canvas
   const [isFitEdgeToEdge, setIsFitEdgeToEdge] = useState<boolean>(false);
   const [isRatioLocked, setIsRatioLocked] = useState<boolean>(true);
@@ -566,10 +584,10 @@ export const PrintView: React.FC<PrintViewProps> = ({
   }, [activeTemplate, machine, values, exportWidthPx, exportHeightPx, exportOrientation, contentScale, isFitEdgeToEdge]);
 
   // Quality validation
-  const issues = validateTemplateQuality(activeTemplate, machine, packProfile);
+  const issues = validateTemplateQuality(activeTemplate, machine, activePackProfile);
 
   // Pass plan
-  const passPlan = buildPassPlan(activeTemplate, machine, packProfile, currentBatch?.id || 'TP014');
+  const passPlan = buildPassPlan(activeTemplate, machine, activePackProfile, currentBatch?.id || 'TP014');
 
   // Derived filename identifiers with distinct pack size segregation
   const currentPackSizeClean = (currentAlloc?.packSize || activeTemplate.packSizeScope || '100g')
@@ -589,27 +607,93 @@ export const PrintView: React.FC<PrintViewProps> = ({
     onUpdateTemplate(res.template);
   };
 
+  // Unified Live Physical Preview render helper used identically across ALL individual downloads, batch ZIP exports, and hardware transmissions.
+  const canvasToPngBlob = (canvas: HTMLCanvasElement): Promise<Blob> => {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob(blob => {
+        if (blob) resolve(blob);
+        else reject(new Error('Failed to encode PNG blob'));
+      }, 'image/png');
+    });
+  };
+
+  const renderPackExportWithPreviewSettings = (
+    targetTemplate: Template,
+    targetPackProfile: PackProfile,
+    targetValues: Record<string, string>,
+    filePrefix: string
+  ) => {
+    const mult = exportQuality === '4x' ? 4 : exportQuality === '2x' ? 2 : 1;
+    const effectiveDpi = (machine.defaultDpi || 300) * mult;
+
+    const bandMm = targetTemplate.customBandMm || machine.printBandMm || 12.5;
+    const lengthMm = targetTemplate.customLengthMm || targetPackProfile.printWindowLengthMm || (targetTemplate.travel === 'Vertical' ? 35.0 : 45.0);
+    const wMm = targetTemplate.travel === 'Vertical' ? bandMm : lengthMm;
+    const hMm = targetTemplate.travel === 'Vertical' ? lengthMm : bandMm;
+
+    const packBaseSwathPx = Math.round(bandMm * dpmmSafe);
+    const packBaseLengthPx = Math.round(lengthMm * dpmmSafe);
+    const packHorizontal = (targetTemplate.travel === 'Vertical' && isRotated90or270) || (targetTemplate.travel === 'Horizontal' && !isRotated90or270);
+    const packDefaultW = packHorizontal ? packBaseLengthPx : packBaseSwathPx;
+    const packDefaultH = packHorizontal ? packBaseSwathPx : packBaseLengthPx;
+
+    // Preserve any custom pixel sizing adjusted in Live Physical Preview proportionally across all pack sizes
+    const wRatio = defaultWidthPx > 0 ? exportWidthPx / defaultWidthPx : 1;
+    const hRatio = defaultHeightPx > 0 ? exportHeightPx / defaultHeightPx : 1;
+    const scaledW = Math.max(20, Math.round(packDefaultW * wRatio));
+    const scaledH = Math.max(20, Math.round(packDefaultH * hRatio));
+
+    const targetDocW = isRotated90or270 ? scaledH : scaledW;
+    const targetDocH = isRotated90or270 ? scaledW : scaledH;
+
+    const canvas = renderTemplateToCanvas(targetTemplate, machine, targetValues, {
+      forDownload: true,
+      widthMm: wMm,
+      heightMm: hMm,
+      targetWidthPx: targetDocW * mult,
+      targetHeightPx: targetDocH * mult,
+      downloadOrientation: exportOrientation,
+      contentScale: contentScale,
+      fitEdgeToEdge: isFitEdgeToEdge,
+      scaleMultiplier: mult
+    });
+
+    const svgString = renderTemplateToSvgString(targetTemplate, machine, targetValues, {
+      widthMm: wMm,
+      heightMm: hMm,
+      downloadOrientation: exportOrientation,
+      contentScale: contentScale,
+      fitEdgeToEdge: isFitEdgeToEdge
+    });
+
+    const hdSuffix = mult > 1 ? `_${exportQuality.toUpperCase()}_HD` : '';
+    return {
+      canvas,
+      svgString,
+      mult,
+      effectiveDpi,
+      bmpFileName: `${filePrefix}${hdSuffix}.BMP`,
+      raw1BitFileName: `${filePrefix}_1BIT${hdSuffix}.BMP`,
+      pngFileName: `${filePrefix}${hdSuffix}.PNG`,
+      svgFileName: `${filePrefix}.SVG`,
+    };
+  };
+
   // Crisp Vector SVG Download (Infinite resolution, pure mathematical lines & curves)
   const handleDownloadSvg = () => {
     if (values.mrp === '[Needs MRP]') {
       setExportCompleteMsg('❌ Export blocked: Missing authorized MRP for this pack size.');
       return;
     }
-    const svgString = renderTemplateToSvgString(activeTemplate, machine, values, {
-      widthMm: previewWidthMm,
-      heightMm: previewHeightMm,
-      downloadOrientation: exportOrientation,
-      contentScale: contentScale,
-      fitEdgeToEdge: isFitEdgeToEdge
-    });
-    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+    const rendered = renderPackExportWithPreviewSettings(activeTemplate, activePackProfile, values, baseDownloadPrefix);
+    const blob = new Blob([rendered.svgString], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = svgFileName;
+    a.download = rendered.svgFileName;
     a.click();
     URL.revokeObjectURL(url);
-    setExportCompleteMsg(`Exported ${svgFileName} (Crisp Vector SVG: 100% mathematical precision & sharp curves)`);
+    setExportCompleteMsg(`Exported ${rendered.svgFileName} (Vector SVG • ${exportOrientation === '1to1' ? '0°' : exportOrientation}, Scale ${Math.round(contentScale * 100)}%, ${isFitEdgeToEdge ? 'Edge-to-Edge' : 'Safe Margin'})`);
   };
 
   // Standard Windows BMP Download (Crisp HD 24-bit with Anti-Aliasing)
@@ -618,32 +702,16 @@ export const PrintView: React.FC<PrintViewProps> = ({
       setExportCompleteMsg('❌ Export blocked: Missing authorized MRP for this pack size.');
       return;
     }
-    const mult = exportQuality === '4x' ? 4 : exportQuality === '2x' ? 2 : 1;
-    const targetDocW = isRotated90or270 ? exportHeightPx : exportWidthPx;
-    const targetDocH = isRotated90or270 ? exportWidthPx : exportHeightPx;
-
-    const canvas = renderTemplateToCanvas(activeTemplate, machine, values, {
-      forDownload: true,
-      widthMm: previewWidthMm,
-      heightMm: previewHeightMm,
-      targetWidthPx: targetDocW * mult,
-      targetHeightPx: targetDocH * mult,
-      downloadOrientation: exportOrientation,
-      contentScale: contentScale,
-      fitEdgeToEdge: isFitEdgeToEdge,
-      scaleMultiplier: mult
-    });
-    const effectiveDpi = (machine.defaultDpi || 300) * mult;
-    const bmpBlob = canvasToStandardBmp(canvas, effectiveDpi);
-    const fileName = mult > 1 ? `${baseDownloadPrefix}_${exportQuality.toUpperCase()}_HD.BMP` : bmpFileName;
+    const rendered = renderPackExportWithPreviewSettings(activeTemplate, activePackProfile, values, baseDownloadPrefix);
+    const bmpBlob = canvasToStandardBmp(rendered.canvas, rendered.effectiveDpi);
 
     const url = URL.createObjectURL(bmpBlob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = fileName;
+    a.download = rendered.bmpFileName;
     a.click();
     URL.revokeObjectURL(url);
-    setExportCompleteMsg(`Exported ${fileName} (HD ${effectiveDpi} DPI Canvas BMP: ${canvas.width}px × ${canvas.height}px, ${exportOrientation === '1to1' ? '0° upright' : exportOrientation})`);
+    setExportCompleteMsg(`Exported ${rendered.bmpFileName} (${exportQuality} ${rendered.effectiveDpi} DPI Canvas BMP: ${rendered.canvas.width}px × ${rendered.canvas.height}px, ${exportOrientation === '1to1' ? '0° upright' : exportOrientation})`);
   };
 
   // Direct 1-bit Raw Industrial BMP Download
@@ -652,32 +720,16 @@ export const PrintView: React.FC<PrintViewProps> = ({
       setExportCompleteMsg('❌ Export blocked: Missing authorized MRP for this pack size.');
       return;
     }
-    const mult = exportQuality === '4x' ? 4 : exportQuality === '2x' ? 2 : 1;
-    const targetDocW = isRotated90or270 ? exportHeightPx : exportWidthPx;
-    const targetDocH = isRotated90or270 ? exportWidthPx : exportHeightPx;
-
-    const canvas = renderTemplateToCanvas(activeTemplate, machine, values, {
-      forDownload: true,
-      widthMm: previewWidthMm,
-      heightMm: previewHeightMm,
-      targetWidthPx: targetDocW * mult,
-      targetHeightPx: targetDocH * mult,
-      downloadOrientation: exportOrientation,
-      contentScale: contentScale,
-      fitEdgeToEdge: isFitEdgeToEdge,
-      scaleMultiplier: mult
-    });
-    const effectiveDpi = (machine.defaultDpi || 300) * mult;
-    const bmpBlob = canvasTo1BitBmp(canvas, effectiveDpi);
-    const fileName = mult > 1 ? `${baseDownloadPrefix}_1BIT_${exportQuality.toUpperCase()}_HD.BMP` : raw1BitFileName;
+    const rendered = renderPackExportWithPreviewSettings(activeTemplate, activePackProfile, values, baseDownloadPrefix);
+    const bmpBlob = canvasTo1BitBmp(rendered.canvas, rendered.effectiveDpi);
 
     const url = URL.createObjectURL(bmpBlob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = fileName;
+    a.download = rendered.raw1BitFileName;
     a.click();
     URL.revokeObjectURL(url);
-    setExportCompleteMsg(`Exported ${fileName} (HD ${effectiveDpi} DPI 1-Bit BMP: ${canvas.width}px × ${canvas.height}px, ${exportOrientation === '1to1' ? '0° upright' : exportOrientation})`);
+    setExportCompleteMsg(`Exported ${rendered.raw1BitFileName} (${exportQuality} ${rendered.effectiveDpi} DPI 1-Bit BMP: ${rendered.canvas.width}px × ${rendered.canvas.height}px, ${exportOrientation === '1to1' ? '0° upright' : exportOrientation})`);
   };
 
   // Direct High-Resolution Canvas PNG Download with HD Super-Sampling
@@ -686,114 +738,136 @@ export const PrintView: React.FC<PrintViewProps> = ({
       setExportCompleteMsg('❌ Export blocked: Missing authorized MRP for this pack size.');
       return;
     }
-    const mult = exportQuality === '4x' ? 4 : exportQuality === '2x' ? 2 : 1;
-    const targetDocW = isRotated90or270 ? exportHeightPx : exportWidthPx;
-    const targetDocH = isRotated90or270 ? exportWidthPx : exportHeightPx;
-
-    const canvas = renderTemplateToCanvas(activeTemplate, machine, values, {
-      forDownload: true,
-      widthMm: previewWidthMm,
-      heightMm: previewHeightMm,
-      targetWidthPx: targetDocW * mult,
-      targetHeightPx: targetDocH * mult,
-      downloadOrientation: exportOrientation,
-      contentScale: contentScale,
-      fitEdgeToEdge: isFitEdgeToEdge,
-      scaleMultiplier: mult
-    });
-    const fileName = mult > 1 ? `${baseDownloadPrefix}_${exportQuality.toUpperCase()}_HD.PNG` : pngFileName;
-    const url = canvas.toDataURL('image/png');
+    const rendered = renderPackExportWithPreviewSettings(activeTemplate, activePackProfile, values, baseDownloadPrefix);
+    const url = rendered.canvas.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = fileName;
+    a.download = rendered.pngFileName;
     a.click();
-    setExportCompleteMsg(`Exported ${fileName} (HD ${mult * 300} DPI Crisp PNG: ${canvas.width}px × ${canvas.height}px)`);
+    setExportCompleteMsg(`Exported ${rendered.pngFileName} (${exportQuality} ${rendered.effectiveDpi} DPI Crisp PNG: ${rendered.canvas.width}px × ${rendered.canvas.height}px)`);
   };
 
-  // ZIP Package with INDEX.TXT Download
+  // ZIP Package with INDEX.TXT Download (exports ALL pack sizes in batch with active Live Physical Preview settings, defaulting to 1x)
   const handleDownloadZip = async () => {
     if (values.mrp === '[Needs MRP]') {
       setExportCompleteMsg('❌ Export blocked: Missing authorized MRP for this pack size.');
       return;
     }
 
-    if (currentProduct && currentBatch && currentAlloc) {
-      const currentSku = skus.find(s => s.productId === currentProduct.id && s.packSize.toLowerCase() === currentAlloc.packSize.toLowerCase());
-      const preflight = runPreflightCheck({
-        product: currentProduct,
-        sku: currentSku || null,
-        batch: currentBatch,
-        allocation: currentAlloc,
-        template: activeTemplate,
-        machine,
-        packProfile
-      });
-      if (!preflight.passed) {
-        setExportCompleteMsg(`❌ Export blocked by preflight: ${preflight.blockers[0]}`);
-        return;
+    const allocationsToExport: BatchAllocation[] = (!reprintJob && currentBatch && currentBatch.allocations.length > 0)
+      ? currentBatch.allocations
+      : (currentAlloc ? [currentAlloc] : []);
+
+    if (currentProduct && currentBatch && allocationsToExport.length > 0) {
+      for (const alloc of allocationsToExport) {
+        const allocSku = skus.find(s => s.productId === currentProduct.id && s.packSize.toLowerCase() === alloc.packSize.toLowerCase());
+        const resolvedForAlloc = (!reprintJob && templates && templates.length > 0)
+          ? resolveLayout(currentProduct.id, alloc.packSize, normalizePackType(activePackType), templates, packProfiles || [packProfile])
+          : { template: activeTemplate };
+        const allocTemplate = resolvedForAlloc.template || activeTemplate;
+        const allocProfile = resolveProfileForPackSize(alloc.packSize);
+
+        const preflight = runPreflightCheck({
+          product: currentProduct,
+          sku: allocSku || null,
+          batch: currentBatch,
+          allocation: alloc,
+          template: allocTemplate,
+          machine,
+          packProfile: allocProfile
+        });
+        if (!preflight.passed) {
+          setExportCompleteMsg(`❌ Export blocked by preflight (${alloc.packSize}): ${preflight.blockers[0]}`);
+          return;
+        }
       }
     }
 
     setIsExporting(true);
     try {
-      const targetDocW = isRotated90or270 ? exportHeightPx : exportWidthPx;
-      const targetDocH = isRotated90or270 ? exportWidthPx : exportHeightPx;
+      const files: { filename: string; blob: Blob; description: string }[] = [];
+      const mult = exportQuality === '4x' ? 4 : exportQuality === '2x' ? 2 : 1;
+      const effectiveDpi = (machine.defaultDpi || 300) * mult;
+      const exportedSizes: string[] = [];
+      let totalPasses = passPlan.totalPasses;
 
-      const canvas = renderTemplateToCanvas(activeTemplate, machine, values, {
-        forDownload: true,
-        widthMm: previewWidthMm,
-        heightMm: previewHeightMm,
-        targetWidthPx: targetDocW,
-        targetHeightPx: targetDocH,
-        downloadOrientation: exportOrientation,
-        contentScale: contentScale,
-        fitEdgeToEdge: isFitEdgeToEdge
-      });
-      const bmpBlob = canvasToStandardBmp(canvas);
-      const raw1BitBlob = canvasTo1BitBmp(canvas);
-      const bmpName = bmpFileName;
-      const rawName = raw1BitFileName;
+      if (allocationsToExport.length > 0 && currentProduct && currentBatch) {
+        for (const alloc of allocationsToExport) {
+          const isCurrent = currentAlloc && alloc.id === currentAlloc.id;
+          const resolvedForAlloc = (!reprintJob && templates && templates.length > 0)
+            ? resolveLayout(currentProduct.id, alloc.packSize, normalizePackType(activePackType), templates, packProfiles || [packProfile])
+            : { template: activeTemplate };
+          const packTemplate = (isCurrent ? activeTemplate : resolvedForAlloc.template) || activeTemplate;
+          const packProfileResolved = isCurrent ? activePackProfile : resolveProfileForPackSize(alloc.packSize);
+          const packValues = (isCurrent || reprintJob?.valuesSnapshot) ? values : buildValuesForAllocation(alloc);
+          const packSizeClean = alloc.packSize.toUpperCase().replace(/\s+/g, '');
+          const prefix = `${currentBatchIdClean}_${packSizeClean}`;
 
-      const svgString = renderTemplateToSvgString(activeTemplate, machine, values, {
-        widthMm: previewWidthMm,
-        heightMm: previewHeightMm,
-        downloadOrientation: exportOrientation,
-        contentScale: contentScale,
-        fitEdgeToEdge: isFitEdgeToEdge
-      });
-      const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+          const rendered = renderPackExportWithPreviewSettings(packTemplate, packProfileResolved, packValues, prefix);
+          const bmpBlob = canvasToStandardBmp(rendered.canvas, rendered.effectiveDpi);
+          const raw1BitBlob = canvasTo1BitBmp(rendered.canvas, rendered.effectiveDpi);
+          const pngBlob = await canvasToPngBlob(rendered.canvas);
+          const svgBlob = new Blob([rendered.svgString], { type: 'image/svg+xml;charset=utf-8' });
+          const packPass = buildPassPlan(packTemplate, machine, packProfileResolved, currentBatch.id);
+          totalPasses = Math.max(totalPasses, packPass.totalPasses);
 
-      const files = [
-        {
-          filename: bmpName,
-          blob: bmpBlob,
-          description: `Pass 1 of 1: ${currentProduct?.name || 'Product'} ${currentAlloc?.packSize || '100g'} (Standard Windows BMP)`
-        },
-        {
-          filename: rawName,
-          blob: raw1BitBlob,
-          description: `Pass 1 of 1: 1-Bit Raw Controller Binary BMP`
-        },
-        {
-          filename: svgFileName,
-          blob: svgBlob,
-          description: `Pass 1 of 1: Crisp Vector SVG (Infinite Resolution, Sharp Lines & Curves)`
+          exportedSizes.push(alloc.packSize);
+          files.push(
+            {
+              filename: rendered.bmpFileName,
+              blob: bmpBlob,
+              description: `${currentProduct.name} ${alloc.packSize} (${exportQuality} ${effectiveDpi} DPI Canvas BMP, ${rendered.canvas.width}x${rendered.canvas.height}px)`
+            },
+            {
+              filename: rendered.raw1BitFileName,
+              blob: raw1BitBlob,
+              description: `${currentProduct.name} ${alloc.packSize} (${exportQuality} ${effectiveDpi} DPI 1-Bit Raw Controller BMP)`
+            },
+            {
+              filename: rendered.pngFileName,
+              blob: pngBlob,
+              description: `${currentProduct.name} ${alloc.packSize} (${exportQuality} ${effectiveDpi} DPI Crisp PNG)`
+            },
+            {
+              filename: rendered.svgFileName,
+              blob: svgBlob,
+              description: `${currentProduct.name} ${alloc.packSize} (Crisp Vector SVG)`
+            }
+          );
         }
-      ];
+      } else {
+        const rendered = renderPackExportWithPreviewSettings(activeTemplate, activePackProfile, values, baseDownloadPrefix);
+        const bmpBlob = canvasToStandardBmp(rendered.canvas, rendered.effectiveDpi);
+        const raw1BitBlob = canvasTo1BitBmp(rendered.canvas, rendered.effectiveDpi);
+        const pngBlob = await canvasToPngBlob(rendered.canvas);
+        const svgBlob = new Blob([rendered.svgString], { type: 'image/svg+xml;charset=utf-8' });
+        exportedSizes.push(currentAlloc?.packSize || '100 g');
+        files.push(
+          { filename: rendered.bmpFileName, blob: bmpBlob, description: `Canvas BMP (${exportQuality} ${effectiveDpi} DPI)` },
+          { filename: rendered.raw1BitFileName, blob: raw1BitBlob, description: `1-Bit Raw Controller BMP (${exportQuality} ${effectiveDpi} DPI)` },
+          { filename: rendered.pngFileName, blob: pngBlob, description: `Crisp PNG (${exportQuality} ${effectiveDpi} DPI)` },
+          { filename: rendered.svgFileName, blob: svgBlob, description: `Crisp Vector SVG` }
+        );
+      }
 
       const zipBlob = await createExportZip(files, {
         batchId: currentBatch?.id || 'TP014',
         productName: currentProduct?.name || 'Turmeric Powder',
-        packSize: currentAlloc?.packSize || '100 g',
+        packSize: exportedSizes.join(', '),
         machineName: machine.name,
-        passes: passPlan.totalPasses,
-        dpi: machine.defaultDpi
+        passes: totalPasses,
+        dpi: effectiveDpi
       });
+
+      const hdZipSuffix = mult > 1 ? `_${exportQuality.toUpperCase()}_HD` : '';
+      const targetZipName = exportedSizes.length > 1
+        ? `${currentBatchIdClean}_ALL_PACKS_PRINT_PACKAGE${hdZipSuffix}.ZIP`
+        : `${baseDownloadPrefix}_PRINT_PACKAGE${hdZipSuffix}.ZIP`;
 
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = zipFileName;
+      a.download = targetZipName;
       a.click();
       URL.revokeObjectURL(url);
 
@@ -825,7 +899,7 @@ export const PrintView: React.FC<PrintViewProps> = ({
           id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
           timestamp: new Date().toISOString(),
           action: 'PRINT_JOB_EXPORT_ZIP',
-          details: `Exported production ZIP package ${jobCode} for batch ${currentBatch.id} (${currentAlloc.packSize}). Immutable snapshot recorded.`,
+          details: `Exported production ZIP package ${jobCode} (${exportedSizes.join(', ')}) at ${exportQuality} (${effectiveDpi} DPI) for batch ${currentBatch.id}.`,
           user: 'Operator',
           undoable: false
         });
@@ -833,7 +907,9 @@ export const PrintView: React.FC<PrintViewProps> = ({
         onMarkPrinted(currentBatch.id, currentAlloc.id, currentAlloc.expectedPacks);
       }
 
-      setExportCompleteMsg('Production ZIP package generated successfully with INDEX.TXT manifest. Snapshot persisted in History.');
+      setExportCompleteMsg(
+        `Exported ${targetZipName} (${exportedSizes.length} pack size${exportedSizes.length > 1 ? 's' : ''}: ${exportedSizes.join(', ')} @ ${exportQuality} ${effectiveDpi} DPI, ${exportOrientation === '1to1' ? '0°' : exportOrientation}, Scale ${Math.round(contentScale * 100)}%).`
+      );
     } catch (err) {
       console.error(err);
     } finally {
@@ -941,20 +1017,8 @@ export const PrintView: React.FC<PrintViewProps> = ({
     });
 
     try {
-      const targetDocW = isRotated90or270 ? exportHeightPx : exportWidthPx;
-      const targetDocH = isRotated90or270 ? exportWidthPx : exportHeightPx;
-
-      const canvas = renderTemplateToCanvas(activeTemplate, machine, values, {
-        forDownload: true,
-        widthMm: previewWidthMm,
-        heightMm: previewHeightMm,
-        targetWidthPx: targetDocW,
-        targetHeightPx: targetDocH,
-        downloadOrientation: exportOrientation,
-        contentScale: contentScale,
-        fitEdgeToEdge: isFitEdgeToEdge
-      });
-      const bmpBlob = canvasTo1BitBmp(canvas);
+      const rendered = renderPackExportWithPreviewSettings(activeTemplate, activePackProfile, values, baseDownloadPrefix);
+      const bmpBlob = canvasTo1BitBmp(rendered.canvas, rendered.effectiveDpi);
 
       if (transportType === 'network_socket') {
         hardwareManager.setNetworkConfig({ ip: networkIp, port: networkPort });
@@ -2159,10 +2223,13 @@ export const PrintView: React.FC<PrintViewProps> = ({
                   onClick={handleDownloadZip}
                   disabled={isExporting}
                   className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs shadow-md"
-                  title="Download complete ZIP package with INDEX.TXT manifest"
+                  title={`Download complete ZIP package with INDEX.TXT (${exportQuality} • All ${(currentBatch?.allocations?.length || 1)} batch pack size${(currentBatch?.allocations?.length || 1) > 1 ? 's' : ''} using Live Physical Preview settings)`}
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Download USB Package (.ZIP)</span>
+                  <span>
+                    Download USB Package (.ZIP • {exportQuality}
+                    {(currentBatch?.allocations?.length || 0) > 1 ? ` All ${currentBatch!.allocations.length} Sizes` : ''})
+                  </span>
                 </button>
               </div>
 

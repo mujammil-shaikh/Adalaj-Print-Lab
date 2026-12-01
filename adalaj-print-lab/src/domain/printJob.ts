@@ -4,6 +4,7 @@
  */
 
 import type { Batch, BatchAllocation, Product, SKU, Template, MachineProfile, PackProfile, PrintJob, PassPlan, PrintTransform } from '../types';
+import { resolveEffectiveAllocationMrp } from './batchCommands';
 
 export interface PreflightResult {
   passed: boolean;
@@ -58,11 +59,13 @@ export function runPreflightCheck(params: {
   if (!packProfile) warnings.push('Using fallback pack profile; physical window may not be calibrated');
 
   // Verify Commercial Value Truth (P0-03)
+  const resolvedCommercial = allocation
+    ? resolveEffectiveAllocationMrp(allocation, sku ? [sku] : [], product?.id)
+    : { mrp: sku?.mrp, ratePerGm: undefined, isOverride: false };
+
   if (allocation) {
-    if (typeof allocation.mrpSnapshot !== 'number' || isNaN(allocation.mrpSnapshot) || allocation.mrpSnapshot <= 0) {
-      if (typeof sku?.mrp !== 'number' || isNaN(sku.mrp) || sku.mrp <= 0) {
-        blockers.push(`Missing authorized MRP for pack size ${allocation.packSize}. Printing without an authorized price is prohibited.`);
-      }
+    if (typeof resolvedCommercial.mrp !== 'number' || isNaN(resolvedCommercial.mrp) || resolvedCommercial.mrp <= 0) {
+      blockers.push(`Missing authorized MRP for pack size ${allocation.packSize}. Printing without an authorized price is prohibited.`);
     }
 
     if (!allocation.mfd || allocation.mfd.trim() === '') {
@@ -97,13 +100,13 @@ export function runPreflightCheck(params: {
       weight: allocation?.packSize || sku?.packSize || '100 g',
       net_weight: allocation?.packSize || sku?.packSize || '100 g',
       net_qty: allocation?.packSize || sku?.packSize || '100 g',
-      mrp: allocation?.mrpSnapshot ? `₹${allocation.mrpSnapshot}` : (sku?.mrp ? `₹${sku.mrp}` : '₹50'),
-      price: allocation?.mrpSnapshot ? `₹${allocation.mrpSnapshot}` : (sku?.mrp ? `₹${sku.mrp}` : '₹50'),
+      mrp: resolvedCommercial.mrp ? `₹${resolvedCommercial.mrp}` : '₹50',
+      price: resolvedCommercial.mrp ? `₹${resolvedCommercial.mrp}` : '₹50',
       mfd: allocation?.mfd || '01/01/26',
       best_before: allocation?.bestBefore || '01/01/27',
       expiry: allocation?.bestBefore || '01/01/27',
       exp: allocation?.bestBefore || '01/01/27',
-      rate_per_gm: allocation?.ratePerGmSnapshot ? `₹${allocation.ratePerGmSnapshot.toFixed(2)}/g` : '₹0.50/g',
+      rate_per_gm: resolvedCommercial.ratePerGm ? `₹${resolvedCommercial.ratePerGm.toFixed(2)}/g` : '₹0.50/g',
     };
 
     for (const obj of template.objects) {

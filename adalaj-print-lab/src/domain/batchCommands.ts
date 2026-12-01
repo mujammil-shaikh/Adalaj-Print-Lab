@@ -17,7 +17,64 @@ export interface CreateBatchInput {
     packSize: string;
     allocatedKg: number;
     mrp?: number;
+    isMrpOverride?: boolean;
   }[];
+}
+
+/**
+ * Resolves the effective MRP and ₹/g rate for a batch allocation.
+ * Uses the product SKU's live MRP by default, and only uses allocation.mrpSnapshot
+ * when that batch allocation has an explicit 1-time MRP override (isMrpOverridden),
+ * or when no valid SKU MRP exists.
+ */
+export function resolveEffectiveAllocationMrp(
+  allocation: Pick<BatchAllocation, 'packSize' | 'productId' | 'mrpSnapshot' | 'ratePerGmSnapshot' | 'isMrpOverridden'>,
+  skus: SKU[],
+  productId?: string
+): { mrp: number | undefined; ratePerGm: number | undefined; isOverride: boolean; matchedSku?: SKU } {
+  const targetProductId = productId || allocation.productId;
+  const matchedSku = skus.find(
+    s => s.productId === targetProductId && s.packSize.toLowerCase() === allocation.packSize.toLowerCase()
+  );
+  const packGrams = parsePackSizeToGrams(allocation.packSize);
+
+  const hasValidOverride = Boolean(
+    allocation.isMrpOverridden &&
+    typeof allocation.mrpSnapshot === 'number' &&
+    !isNaN(allocation.mrpSnapshot) &&
+    allocation.mrpSnapshot > 0
+  );
+
+  if (hasValidOverride) {
+    const mrp = allocation.mrpSnapshot as number;
+    return {
+      mrp,
+      ratePerGm: calculateRatePerGram(mrp, packGrams) || allocation.ratePerGmSnapshot,
+      isOverride: true,
+      matchedSku,
+    };
+  }
+
+  if (matchedSku && typeof matchedSku.mrp === 'number' && !isNaN(matchedSku.mrp) && matchedSku.mrp > 0) {
+    return {
+      mrp: matchedSku.mrp,
+      ratePerGm: calculateRatePerGram(matchedSku.mrp, packGrams) || undefined,
+      isOverride: false,
+      matchedSku,
+    };
+  }
+
+  const fallbackMrp =
+    typeof allocation.mrpSnapshot === 'number' && !isNaN(allocation.mrpSnapshot) && allocation.mrpSnapshot > 0
+      ? allocation.mrpSnapshot
+      : undefined;
+
+  return {
+    mrp: fallbackMrp,
+    ratePerGm: fallbackMrp ? (calculateRatePerGram(fallbackMrp, packGrams) || allocation.ratePerGmSnapshot) : undefined,
+    isOverride: false,
+    matchedSku,
+  };
 }
 
 export function generateNextBatchId(
@@ -65,7 +122,10 @@ export function createBatchCommand(
     return { success: false, error: 'At least one pack allocation is required' };
   }
 
-  // 3. Parse Dates
+  // 3. Parse Dates (Compulsory Manufacturing Date)
+  if (!input.lotDate || !input.lotDate.trim()) {
+    return { success: false, error: 'Manufacturing Date (MFD) is required' };
+  }
   let mfdCalendar;
   try {
     mfdCalendar = parseDateInput(input.lotDate);
@@ -86,8 +146,17 @@ export function createBatchCommand(
       s => s.productId === product.id && s.packSize.toLowerCase() === row.packSize.toLowerCase()
     );
 
-    // MRP must come from row or matched SKU. Never guessed/invented.
-    const mrp = (typeof row.mrp === 'number' && row.mrp > 0) ? row.mrp : matchedSku?.mrp;
+    // MRP defaults dynamically from Product SKU unless explicitly overridden once for this batch.
+    const skuMrp = (matchedSku && typeof matchedSku.mrp === 'number' && !isNaN(matchedSku.mrp) && matchedSku.mrp > 0)
+      ? matchedSku.mrp
+      : undefined;
+    const rowMrp = (typeof row.mrp === 'number' && !isNaN(row.mrp) && row.mrp > 0)
+      ? row.mrp
+      : undefined;
+    const isMrpOverridden = Boolean(
+      rowMrp !== undefined && (row.isMrpOverride === true || (skuMrp !== undefined && Math.abs(rowMrp - skuMrp) > 0.0001))
+    );
+    const mrp = isMrpOverridden ? rowMrp : (skuMrp ?? rowMrp);
     const ratePerGm = mrp ? calculateRatePerGram(mrp, packGrams) : undefined;
 
     // Shelf life: check SKU override first, then product default, default to 12
@@ -108,6 +177,7 @@ export function createBatchCommand(
       bestBefore: bbFormatted,
       mrpSnapshot: mrp,
       ratePerGmSnapshot: ratePerGm || undefined,
+      isMrpOverridden,
       templateVersionSnapshot: 1,
       printStatus: 'Pending',
       packsPrinted: 0,
@@ -150,6 +220,9 @@ export function duplicateBatchCommand(
     return { success: false, error: `Batch ID "${cleanId}" already exists.` };
   }
 
+  if (!newLotDate || !newLotDate.trim()) {
+    return { success: false, error: 'Manufacturing Date (MFD) is required' };
+  }
   let mfdCalendar;
   try {
     mfdCalendar = parseDateInput(newLotDate);
@@ -165,6 +238,10 @@ export function duplicateBatchCommand(
     );
     const shelfLifeMonths = matchedSku?.shelfLifeOverrideMonths || product.defaultShelfLifeMonths || 12;
     const bbCalendar = calculateBestBeforeDate(mfdCalendar, shelfLifeMonths);
+    const defaultMrp = (matchedSku && typeof matchedSku.mrp === 'number' && matchedSku.mrp > 0)
+      ? matchedSku.mrp
+      : oldAlloc.mrpSnapshot;
+    const defaultRate = defaultMrp ? calculateRatePerGram(defaultMrp, packGrams) : oldAlloc.ratePerGmSnapshot;
 
     return {
       id: `alloc_${cleanId}_${Date.now()}_${idx + 1}`,
@@ -176,8 +253,9 @@ export function duplicateBatchCommand(
       expectedPacks: oldAlloc.expectedPacks,
       mfd: mfdFormatted,
       bestBefore: formatCalendarDateDMY(bbCalendar),
-      mrpSnapshot: oldAlloc.mrpSnapshot,
-      ratePerGmSnapshot: oldAlloc.ratePerGmSnapshot,
+      mrpSnapshot: defaultMrp,
+      ratePerGmSnapshot: defaultRate || undefined,
+      isMrpOverridden: false,
       templateVersionSnapshot: oldAlloc.templateVersionSnapshot,
       printStatus: 'Pending',
       packsPrinted: 0,

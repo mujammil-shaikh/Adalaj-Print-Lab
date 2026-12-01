@@ -126,6 +126,97 @@ describe('Domain: Print Job & Preflight (P0-03, P0-04, P0-05, E2E-03, E2E-08, E2
     expect(preflight.blockers.some(b => b.includes('Missing authorized MRP'))).toBe(true);
   });
 
+  it('uses Product SKU MRP by default in preflight and respects 1-time override flag', () => {
+    const skuLive: SKU = {
+      id: 'sku_live',
+      productId: 'prod_turmeric',
+      packType: 'Flat Pouch',
+      packSize: '100 g',
+      netWeightGrams: 100,
+      unit: 'g',
+      mrp: 65,
+      enabled: true,
+    };
+
+    const batchBase: Batch = {
+      id: 'ADTP020',
+      productId: 'prod_turmeric',
+      rawMaterialKg: 10,
+      lotDate: '2026-12-01',
+      status: 'Open',
+      allocations: [
+        {
+          id: 'alloc_default',
+          batchId: 'ADTP020',
+          skuId: 'sku_live',
+          productId: 'prod_turmeric',
+          packSize: '100 g',
+          allocatedKg: 5,
+          expectedPacks: 50,
+          mfd: '01/12/26',
+          bestBefore: '30/11/27',
+          mrpSnapshot: 55,
+          isMrpOverridden: false,
+          templateVersionSnapshot: 1,
+          printStatus: 'Pending',
+          packsPrinted: 0,
+        },
+        {
+          id: 'alloc_override',
+          batchId: 'ADTP020',
+          skuId: 'sku_live',
+          productId: 'prod_turmeric',
+          packSize: '100 g',
+          allocatedKg: 5,
+          expectedPacks: 50,
+          mfd: '01/12/26',
+          bestBefore: '30/11/27',
+          mrpSnapshot: 75,
+          isMrpOverridden: true,
+          templateVersionSnapshot: 1,
+          printStatus: 'Pending',
+          packsPrinted: 0,
+        },
+      ],
+      createdAt: '',
+    };
+
+    const resDefault = runPreflightCheck({
+      product: mockProduct,
+      sku: skuLive,
+      batch: batchBase,
+      allocation: batchBase.allocations[0],
+      template: mockTemplate,
+      machine: mockMachine,
+      packProfile: mockPackProfile,
+    });
+    expect(resDefault.passed).toBe(true);
+
+    // If SKU MRP becomes missing and allocation was NOT overridden (mrpSnapshot cleared), preflight blocks
+    const resMissing = runPreflightCheck({
+      product: mockProduct,
+      sku: { ...skuLive, mrp: undefined },
+      batch: batchBase,
+      allocation: { ...batchBase.allocations[0], mrpSnapshot: undefined },
+      template: mockTemplate,
+      machine: mockMachine,
+      packProfile: mockPackProfile,
+    });
+    expect(resMissing.passed).toBe(false);
+
+    // If allocation HAS a 1-time override (₹75) even with no SKU MRP, preflight passes
+    const resOverrideOnly = runPreflightCheck({
+      product: mockProduct,
+      sku: { ...skuLive, mrp: undefined },
+      batch: batchBase,
+      allocation: batchBase.allocations[1],
+      template: mockTemplate,
+      machine: mockMachine,
+      packProfile: mockPackProfile,
+    });
+    expect(resOverrideOnly.passed).toBe(true);
+  });
+
   it('creates an immutable snapshot that remains unchanged when template is modified (P0-04, E2E-11)', () => {
     const liveTemplate: Template = { ...mockTemplate, name: 'Original Name' };
     const liveValues = { mrp: '₹50', batch: 'ADTP014' };

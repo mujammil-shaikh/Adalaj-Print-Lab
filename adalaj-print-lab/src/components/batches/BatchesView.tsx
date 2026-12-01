@@ -25,7 +25,7 @@ import {
   Sparkles
 } from 'lucide-react';
 import type { Batch, BatchAllocation, Product, SKU } from '../../types';
-import { createBatchCommand, generateNextBatchId } from '../../domain/batchCommands';
+import { createBatchCommand, generateNextBatchId, resolveEffectiveAllocationMrp } from '../../domain/batchCommands';
 import { parseDateInput, calculateBestBeforeDate, formatCalendarDateDMY } from '../../domain/dates';
 import { createLooseStockRecord, allocateFromLooseStock } from '../../domain/looseStock';
 import { db } from '../../services/db';
@@ -82,13 +82,21 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
     packSize: string;
     allocatedKg: number;
     mrp: string;
+    isMrpOverride?: boolean;
   }
 
   const [wizardAllocations, setWizardAllocations] = useState<WizardAllocRow[]>([
-    { id: 'row_1', packSize: '100 g', allocatedKg: 15, mrp: '50' },
-    { id: 'row_2', packSize: '500 g', allocatedKg: 15, mrp: '220' }
+    { id: 'row_1', packSize: '100 g', allocatedKg: 15, mrp: '50', isMrpOverride: false },
+    { id: 'row_2', packSize: '500 g', allocatedKg: 15, mrp: '220', isMrpOverride: false }
   ]);
   const [mrpErrorAlert, setMrpErrorAlert] = useState('');
+
+  const findSkuMrpStr = (prodId: string, packSize: string): string => {
+    const matched = skus.find(
+      s => s.productId === prodId && s.packSize.toLowerCase() === packSize.toLowerCase()
+    );
+    return matched?.mrp && matched.mrp > 0 ? String(matched.mrp) : '';
+  };
 
   // Auto-generate sequence for a product prefix
   const handleAutoSequenceBatchId = (prodId: string) => {
@@ -116,6 +124,10 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
 
     if (!editBatchId.trim()) {
       setEditErrorMsg('Batch ID is required.');
+      return;
+    }
+    if (!editLotDate || !editLotDate.trim()) {
+      setEditErrorMsg('Manufacturing Date (MFD) is compulsory.');
       return;
     }
 
@@ -193,16 +205,17 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
 
     // Pre-populate with actual enabled SKUs for this product (WF-015)
     const enabledSkus = skus.filter(s => s.productId === prod?.id && s.enabled);
-    const initialRows = (enabledSkus.length > 0
-      ? enabledSkus.slice(0, 2).map((s, idx) => ({
+    const initialRows: WizardAllocRow[] = (enabledSkus.length > 0
+      ? enabledSkus.slice(0, 3).map((s, idx) => ({
           id: `alloc_${Date.now()}_${idx + 1}`,
           packSize: s.packSize,
           allocatedKg: 15,
-          mrp: s.mrp ? String(s.mrp) : ''
+          mrp: s.mrp ? String(s.mrp) : '',
+          isMrpOverride: false,
         }))
       : [
-          { id: `alloc_${Date.now()}_1`, packSize: '100 g', allocatedKg: 15, mrp: '' },
-          { id: `alloc_${Date.now()}_2`, packSize: '500 g', allocatedKg: 15, mrp: '' }
+          { id: `alloc_${Date.now()}_1`, packSize: '100 g', allocatedKg: 15, mrp: findSkuMrpStr(prod?.id || '', '100 g'), isMrpOverride: false },
+          { id: `alloc_${Date.now()}_2`, packSize: '500 g', allocatedKg: 15, mrp: findSkuMrpStr(prod?.id || '', '500 g'), isMrpOverride: false }
         ]
     );
     setWizardAllocations(initialRows);
@@ -211,15 +224,15 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
 
   const handleAddWizardAllocRow = (suggestedSize = '200 g') => {
     const prod = products.find(p => p.id === selectedProductId) || products[0];
-    const matched = skus.find(s => s.productId === prod?.id && s.packSize.toLowerCase() === suggestedSize.toLowerCase());
-    const mrp = matched?.mrp ? String(matched.mrp) : '';
+    const mrp = findSkuMrpStr(prod?.id || '', suggestedSize);
     setWizardAllocations(prev => [
       ...prev,
       {
         id: `alloc_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
         packSize: suggestedSize,
         allocatedKg: 5,
-        mrp
+        mrp,
+        isMrpOverride: false,
       }
     ]);
   };
@@ -228,8 +241,38 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
     setWizardAllocations(prev => prev.filter(r => r.id !== id));
   };
 
-  const handleUpdateWizardAllocRow = (id: string, field: 'packSize' | 'allocatedKg' | 'mrp', val: any) => {
-    setWizardAllocations(prev => prev.map(r => r.id === id ? { ...r, [field]: val } : r));
+  const handleUpdateWizardAllocRow = (id: string, field: 'packSize' | 'allocatedKg' | 'mrp' | 'resetMrp', val: any) => {
+    const prod = products.find(p => p.id === selectedProductId) || products[0];
+    setWizardAllocations(prev => prev.map(r => {
+      if (r.id !== id) return r;
+      if (field === 'resetMrp') {
+        return {
+          ...r,
+          mrp: findSkuMrpStr(prod?.id || '', r.packSize),
+          isMrpOverride: false,
+        };
+      }
+      if (field === 'packSize') {
+        const nextSize = String(val);
+        return {
+          ...r,
+          packSize: nextSize,
+          mrp: r.isMrpOverride ? r.mrp : findSkuMrpStr(prod?.id || '', nextSize),
+        };
+      }
+      if (field === 'mrp') {
+        const raw = String(val);
+        const skuDefault = findSkuMrpStr(prod?.id || '', r.packSize);
+        const trimmed = raw.trim();
+        const isOverride = trimmed !== '' && (skuDefault === '' || parseFloat(trimmed) !== parseFloat(skuDefault));
+        return {
+          ...r,
+          mrp: raw,
+          isMrpOverride: isOverride,
+        };
+      }
+      return { ...r, [field]: val };
+    }));
     setMrpErrorAlert('');
   };
 
@@ -243,6 +286,10 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
       setMrpErrorAlert('Please select a valid product first.');
       return;
     }
+    if (!lotDateInput || !lotDateInput.trim()) {
+      setMrpErrorAlert('Manufacturing Date (MFD) is compulsory. Please enter a manufacturing date.');
+      return;
+    }
 
     const effectiveBatchId = (batchIdInput || '').trim() || generateNextBatchId(prod.batchPrefix || 'ADTP', batches);
 
@@ -252,11 +299,12 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
         batchId: effectiveBatchId,
         productId: prod.id,
         rawMaterialKg: Number(rawKgInput) || 0,
-        lotDate: lotDateInput || new Date().toISOString().slice(0, 10),
+        lotDate: lotDateInput.trim(),
         allocations: wizardAllocations.map(r => ({
           packSize: r.packSize,
           allocatedKg: Number(r.allocatedKg) || 0,
           mrp: r.mrp ? parseFloat(r.mrp) : undefined,
+          isMrpOverride: Boolean(r.isMrpOverride),
         })),
       },
       prod,
@@ -314,6 +362,7 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
       bestBefore: bbFormatted,
       mrpSnapshot: mrp,
       ratePerGmSnapshot: (mrp && mrp > 0) ? Math.round((mrp / packGrams) * 100) / 100 : undefined,
+      isMrpOverridden: false,
       templateVersionSnapshot: 1,
       printStatus: 'Pending',
       packsPrinted: 0
@@ -532,13 +581,15 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
                         <th className="p-3">Expected Packs</th>
                         <th className="p-3">MFD</th>
                         <th className="p-3">Best Before</th>
-                        <th className="p-3">M.R.P. Snapshot</th>
+                        <th className="p-3">M.R.P.</th>
                         <th className="p-3">Rate / g</th>
                         <th className="p-3 text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-zinc-800/80 bg-zinc-950/40">
-                      {currentBatch.allocations.map(alloc => (
+                      {currentBatch.allocations.map(alloc => {
+                        const resolved = resolveEffectiveAllocationMrp(alloc, skus, currentBatch.productId);
+                        return (
                         <tr key={alloc.id} className="hover:bg-zinc-800/40">
                           <td className="p-3 font-mono font-bold text-amber-400">
                             {alloc.packSize}
@@ -556,10 +607,13 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
                             {alloc.bestBefore}
                           </td>
                           <td className="p-3 font-mono font-bold text-zinc-100">
-                            ₹{alloc.mrpSnapshot}
+                            <span>{resolved.mrp ? `₹${resolved.mrp}` : '—'}</span>
+                            <span className={`ml-1.5 text-[9px] px-1.5 py-0.5 rounded font-sans font-semibold ${resolved.isOverride ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-zinc-800 text-zinc-400'}`}>
+                              {resolved.isOverride ? '1-Time' : 'Product'}
+                            </span>
                           </td>
                           <td className="p-3 font-mono text-zinc-400">
-                            ₹{alloc.ratePerGmSnapshot?.toFixed(2)}
+                            {resolved.ratePerGm ? `₹${resolved.ratePerGm.toFixed(2)}` : '—'}
                           </td>
                           <td className="p-3 text-right">
                             <div className="flex items-center justify-end gap-1.5">
@@ -579,7 +633,8 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
                             </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -622,6 +677,13 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
                     const newProdId = e.target.value;
                     setSelectedProductId(newProdId);
                     handleAutoSequenceBatchId(newProdId);
+                    setWizardAllocations(prev =>
+                      prev.map(row =>
+                        row.isMrpOverride
+                          ? row
+                          : { ...row, mrp: findSkuMrpStr(newProdId, row.packSize) }
+                      )
+                    );
                   }}
                   className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-zinc-200 focus:outline-hidden"
                 >
@@ -670,13 +732,18 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
               </div>
 
               <div>
-                <label htmlFor="wizard-lot-date" className="font-semibold text-zinc-300 block mb-1">Manufacturing Date</label>
+                <label htmlFor="wizard-lot-date" className="font-semibold text-zinc-300 block mb-1">
+                  Manufacturing Date (MFD) <span className="text-rose-400">* Required</span>
+                </label>
                 <input
                   id="wizard-lot-date"
                   name="mfd"
                   type="date"
                   value={lotDateInput}
-                  onChange={e => setLotDateInput(e.target.value)}
+                  onChange={e => {
+                    setLotDateInput(e.target.value);
+                    setMrpErrorAlert('');
+                  }}
                   required
                   className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-zinc-200 focus:outline-hidden"
                 />
@@ -777,16 +844,32 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
 
                       {/* M.R.P. (₹) */}
                       <div className="sm:col-span-3">
-                        <label htmlFor={`alloc-mrp-${alloc.id}`} className="text-[10px] text-amber-300 font-semibold block mb-0.5">M.R.P. (₹) *</label>
+                        <div className="flex items-center justify-between gap-1 mb-0.5">
+                          <label htmlFor={`alloc-mrp-${alloc.id}`} className="text-[10px] text-amber-300 font-semibold block">
+                            M.R.P. (₹)
+                          </label>
+                          {alloc.isMrpOverride ? (
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateWizardAllocRow(alloc.id, 'resetMrp', null)}
+                              className="text-[9px] text-emerald-400 hover:underline font-semibold"
+                              title="Revert to Product Page default MRP"
+                            >
+                              Reset
+                            </button>
+                          ) : (
+                            <span className="text-[9px] text-zinc-400">Product Default</span>
+                          )}
+                        </div>
                         <input
                           id={`alloc-mrp-${alloc.id}`}
                           name={`mrp_${alloc.id}`}
                           aria-label={`M.R.P. in rupees for row ${alloc.id}`}
                           type="number"
-                          placeholder="e.g. 50"
+                          placeholder={findSkuMrpStr(selectedProductId, alloc.packSize) || 'From Product'}
                           value={alloc.mrp}
                           onChange={e => handleUpdateWizardAllocRow(alloc.id, 'mrp', e.target.value)}
-                          className="w-full bg-zinc-950 border border-amber-500/50 rounded px-2 py-1 font-mono font-bold text-amber-300"
+                          className={`w-full bg-zinc-950 border rounded px-2 py-1 font-mono font-bold ${alloc.isMrpOverride ? 'border-amber-500 text-amber-300' : 'border-zinc-700 text-zinc-200'}`}
                         />
                       </div>
 
@@ -991,7 +1074,9 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
               </div>
 
               <div>
-                <label className="font-semibold text-zinc-300 block mb-1">Production Lot Date</label>
+                <label className="font-semibold text-zinc-300 block mb-1">
+                  Manufacturing Date (MFD) <span className="text-rose-400">* Required</span>
+                </label>
                 <input
                   type="date"
                   value={editLotDate}
@@ -1042,21 +1127,28 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
                   type="button"
                   onClick={() => {
                     const prod = products.find(p => p.id === editProductId) || products[0];
+                    const defaultPackSize = '200 g';
+                    const matchedSku = skus.find(
+                      s => s.productId === editProductId && s.packSize.toLowerCase() === defaultPackSize.toLowerCase()
+                    );
+                    const defaultMrp = matchedSku?.mrp;
+                    const defaultGrams = parsePackGrams(defaultPackSize);
                     const cal = parseDateInput(editLotDate || new Date());
                     const mfdFmt = formatCalendarDateDMY(cal);
-                    const bbFmt = formatCalendarDateDMY(calculateBestBeforeDate(cal, prod?.defaultShelfLifeMonths || 12));
+                    const bbFmt = formatCalendarDateDMY(calculateBestBeforeDate(cal, matchedSku?.shelfLifeOverrideMonths || prod?.defaultShelfLifeMonths || 12));
                     const newAlloc: BatchAllocation = {
                       id: `alloc_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
                       batchId: editBatchId,
                       productId: editProductId,
-                      skuId: `sku_${Date.now()}`,
-                      packSize: '200 g',
+                      skuId: matchedSku?.id || `sku_${Date.now()}`,
+                      packSize: defaultPackSize,
                       allocatedKg: 5,
-                      expectedPacks: 25,
+                      expectedPacks: Math.floor((5 * 1000) / defaultGrams),
                       mfd: mfdFmt,
                       bestBefore: bbFmt,
-                      mrpSnapshot: 95,
-                      ratePerGmSnapshot: 0.48,
+                      mrpSnapshot: defaultMrp,
+                      ratePerGmSnapshot: defaultMrp && defaultGrams > 0 ? Math.round((defaultMrp / defaultGrams) * 100) / 100 : undefined,
+                      isMrpOverridden: false,
                       templateVersionSnapshot: 1,
                       printStatus: 'Pending',
                       packsPrinted: 0
@@ -1084,11 +1176,20 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
                           onChange={e => {
                             const val = e.target.value;
                             const newGrams = parsePackGrams(val);
-                            setEditAllocations(prev => prev.map((a, i) => i === idx ? {
-                              ...a,
-                              packSize: val,
-                              expectedPacks: Math.floor((a.allocatedKg * 1000) / newGrams)
-                            } : a));
+                            const nextSku = skus.find(
+                              s => s.productId === editProductId && s.packSize.toLowerCase() === val.toLowerCase()
+                            );
+                            setEditAllocations(prev => prev.map((a, i) => {
+                              if (i !== idx) return a;
+                              const nextMrp = a.isMrpOverridden ? a.mrpSnapshot : nextSku?.mrp;
+                              return {
+                                ...a,
+                                packSize: val,
+                                expectedPacks: Math.floor((a.allocatedKg * 1000) / newGrams),
+                                mrpSnapshot: nextMrp,
+                                ratePerGmSnapshot: nextMrp && newGrams > 0 ? Math.round((nextMrp / newGrams) * 100) / 100 : undefined,
+                              };
+                            }));
                           }}
                           className="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-bold text-zinc-200"
                         />
@@ -1114,21 +1215,55 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
                       </div>
 
                       <div className="sm:col-span-2">
-                        <label className="text-[10px] text-amber-300 font-semibold block mb-0.5">M.R.P. (₹)</label>
-                        <input
-                          type="number"
-                          step="0.5"
-                          value={alloc.mrpSnapshot ?? ''}
-                          onChange={e => {
-                            const mrpVal = parseFloat(e.target.value) || 0;
-                            setEditAllocations(prev => prev.map((a, i) => i === idx ? {
-                              ...a,
-                              mrpSnapshot: mrpVal,
-                              ratePerGmSnapshot: mrpVal > 0 && grams > 0 ? Math.round((mrpVal / grams) * 100) / 100 : undefined
-                            } : a));
-                          }}
-                          className="w-full bg-zinc-950 border border-amber-500/50 rounded px-2 py-1 font-mono font-bold text-amber-300"
-                        />
+                        {(() => {
+                          const resolvedEdit = resolveEffectiveAllocationMrp(alloc, skus, editProductId);
+                          const skuMrp = resolvedEdit.matchedSku?.mrp;
+                          return (
+                            <>
+                              <div className="flex items-center justify-between gap-1 mb-0.5">
+                                <label className="text-[10px] text-amber-300 font-semibold block">M.R.P. (₹)</label>
+                                {resolvedEdit.isOverride ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditAllocations(prev => prev.map((a, i) => i === idx ? {
+                                        ...a,
+                                        mrpSnapshot: skuMrp,
+                                        ratePerGmSnapshot: skuMrp && grams > 0 ? Math.round((skuMrp / grams) * 100) / 100 : undefined,
+                                        isMrpOverridden: false,
+                                      } : a));
+                                    }}
+                                    className="text-[9px] text-emerald-400 hover:underline font-semibold"
+                                    title="Revert to Product SKU default MRP"
+                                  >
+                                    Reset
+                                  </button>
+                                ) : (
+                                  <span className="text-[9px] text-zinc-500">Product</span>
+                                )}
+                              </div>
+                              <input
+                                type="number"
+                                step="0.5"
+                                value={resolvedEdit.mrp ?? ''}
+                                onChange={e => {
+                                  const raw = e.target.value;
+                                  const mrpVal = parseFloat(raw) || 0;
+                                  const isOverride = raw.trim() !== '' && (skuMrp === undefined || Math.abs(mrpVal - skuMrp) > 0.0001);
+                                  setEditAllocations(prev => prev.map((a, i) => i === idx ? {
+                                    ...a,
+                                    mrpSnapshot: raw.trim() === '' ? skuMrp : mrpVal,
+                                    ratePerGmSnapshot: (raw.trim() === '' ? skuMrp : mrpVal) && grams > 0
+                                      ? Math.round((((raw.trim() === '' ? skuMrp : mrpVal) || 0) / grams) * 100) / 100
+                                      : undefined,
+                                    isMrpOverridden: isOverride,
+                                  } : a));
+                                }}
+                                className={`w-full bg-zinc-950 border rounded px-2 py-1 font-mono font-bold ${resolvedEdit.isOverride ? 'border-amber-500 text-amber-300' : 'border-zinc-700 text-zinc-200'}`}
+                              />
+                            </>
+                          );
+                        })()}
                       </div>
 
                       <div className="sm:col-span-2">

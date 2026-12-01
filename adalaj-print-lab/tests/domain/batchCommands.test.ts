@@ -3,6 +3,7 @@ import {
   generateNextBatchId,
   createBatchCommand,
   duplicateBatchCommand,
+  resolveEffectiveAllocationMrp,
 } from '../../src/domain/batchCommands';
 import type { Product, SKU, Batch } from '../../src/types';
 
@@ -154,5 +155,63 @@ describe('Domain: Batch Commands (WF-005, WF-006, WF-007, WF-008, E2E-04, E2E-07
     expect(newAlloc.mfd).toBe('04/11/26');
     expect(newAlloc.printStatus).toBe('Pending'); // Reset
     expect(newAlloc.packsPrinted).toBe(0); // Reset
+    expect(newAlloc.isMrpOverridden).toBe(false);
+  });
+
+  it('requires compulsory Manufacturing Date (lotDate) on batch creation', () => {
+    const res = createBatchCommand(
+      {
+        batchId: 'ADTP016',
+        productId: 'prod_turmeric',
+        rawMaterialKg: 20,
+        lotDate: '   ',
+        allocations: [{ packSize: '100 g', allocatedKg: 10 }],
+      },
+      mockProduct,
+      mockSkus,
+      []
+    );
+
+    expect(res.success).toBe(false);
+    expect(res.error).toContain('Manufacturing Date');
+  });
+
+  it('defaults MRP from Product SKU unless a 1-time override MRP is entered', () => {
+    const res = createBatchCommand(
+      {
+        batchId: 'ADTP017',
+        productId: 'prod_turmeric',
+        rawMaterialKg: 30,
+        lotDate: '2026-12-01',
+        allocations: [
+          { packSize: '100 g', allocatedKg: 10 }, // follows product SKU (₹50)
+          { packSize: '500 g', allocatedKg: 10, mrp: 245, isMrpOverride: true }, // 1-time override
+        ],
+      },
+      mockProduct,
+      mockSkus,
+      []
+    );
+
+    expect(res.success).toBe(true);
+    const defaultAlloc = res.batch!.allocations[0];
+    const overrideAlloc = res.batch!.allocations[1];
+    expect(defaultAlloc.isMrpOverridden).toBe(false);
+    expect(overrideAlloc.isMrpOverridden).toBe(true);
+    expect(overrideAlloc.mrpSnapshot).toBe(245);
+
+    // Simulate editing Product SKU price on the Products page afterwards (₹50 -> ₹60, ₹220 -> ₹250)
+    const updatedSkus: SKU[] = mockSkus.map(s =>
+      s.packSize === '100 g' ? { ...s, mrp: 60 } : { ...s, mrp: 250 }
+    );
+
+    const resolvedDefault = resolveEffectiveAllocationMrp(defaultAlloc, updatedSkus, mockProduct.id);
+    expect(resolvedDefault.mrp).toBe(60);
+    expect(resolvedDefault.ratePerGm).toBeCloseTo(0.6, 2);
+    expect(resolvedDefault.isOverride).toBe(false);
+
+    const resolvedOverride = resolveEffectiveAllocationMrp(overrideAlloc, updatedSkus, mockProduct.id);
+    expect(resolvedOverride.mrp).toBe(245);
+    expect(resolvedOverride.isOverride).toBe(true);
   });
 });

@@ -232,6 +232,7 @@ export interface BatchAllocation {
   bestBefore: string;
   mrpSnapshot?: number;
   ratePerGmSnapshot?: number;
+  isMrpOverridden?: boolean;
   templateVersionSnapshot: number;
   printStatus: 'Pending' | 'Proofed' | 'Printed';
   packsPrinted: number;
