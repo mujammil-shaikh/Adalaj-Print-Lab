@@ -12,7 +12,7 @@ function localServerSyncDevPlugin(): Plugin {
       dotenv.config({ path: path.resolve(import.meta.dirname, '.env.local') });
       server.middlewares.use('/api/sync', async (req, res, next) => {
         try {
-          const mod = await server.ssrLoadModule('/api/sync.ts');
+          const mod = await server.ssrLoadModule('/api/sync.js');
           await mod.handleSyncRequest(req, res);
         } catch (err) {
           next(err);

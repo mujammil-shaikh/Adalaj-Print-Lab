@@ -5,35 +5,25 @@
 
 const DEFAULT_WORKSPACE_ID = 'adalaj_main';
 
-interface TursoArg {
-  type: 'text' | 'integer';
-  value: string;
-}
-
-interface TursoPipelineRequest {
-  type: 'execute' | 'close';
-  stmt?: {
-    sql: string;
-    args?: TursoArg[];
-  };
-}
-
 function getTursoConfig() {
   const rawUrl = process.env.TURSO_DATABASE_URL || '';
   const authToken = process.env.TURSO_AUTH_TOKEN || '';
   if (!rawUrl || !authToken) {
     return null;
   }
-  const httpUrl = rawUrl
-    .replace(/^libsql:\/\//i, 'https://')
-    .replace(/\/+$/, '') + '/v2/pipeline';
+  const httpUrl =
+    rawUrl
+      .replace(/^libsql:\/\//i, 'https://')
+      .replace(/\/+$/, '') + '/v2/pipeline';
   return { httpUrl, authToken };
 }
 
-async function tursoPipeline(requests: TursoPipelineRequest[]) {
+async function tursoPipeline(requests) {
   const cfg = getTursoConfig();
   if (!cfg) {
-    throw new Error('Server sync database credentials (TURSO_DATABASE_URL / TURSO_AUTH_TOKEN) are not configured.');
+    throw new Error(
+      'Server sync database credentials (TURSO_DATABASE_URL / TURSO_AUTH_TOKEN) are not configured.'
+    );
   }
 
   const response = await fetch(cfg.httpUrl, {
@@ -52,20 +42,7 @@ async function tursoPipeline(requests: TursoPipelineRequest[]) {
     throw new Error(`Turso HTTP ${response.status}: ${errText || response.statusText}`);
   }
 
-  const data = await response.json() as {
-    results?: Array<{
-      type: 'ok' | 'error';
-      response?: {
-        type: string;
-        result?: {
-          cols: Array<{ name: string }>;
-          rows: Array<Array<{ type: string; value: string | null }>>;
-        };
-      };
-      error?: { message: string };
-    }>;
-  };
-
+  const data = await response.json();
   const results = data.results || [];
   for (const r of results) {
     if (r.type === 'error') {
@@ -92,7 +69,7 @@ async function ensureSchema() {
   ]);
 }
 
-function parseBody(req: any): Promise<any> {
+function parseBody(req) {
   if (req.body && typeof req.body === 'object') {
     return Promise.resolve(req.body);
   }
@@ -105,7 +82,7 @@ function parseBody(req: any): Promise<any> {
   }
   return new Promise((resolve) => {
     let raw = '';
-    req.on('data', (chunk: any) => {
+    req.on('data', (chunk) => {
       raw += chunk;
     });
     req.on('end', () => {
@@ -123,7 +100,7 @@ function parseBody(req: any): Promise<any> {
   });
 }
 
-function sendJson(res: any, statusCode: number, body: unknown) {
+function sendJson(res, statusCode, body) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
   res.setHeader('Pragma', 'no-cache');
@@ -138,7 +115,7 @@ function sendJson(res: any, statusCode: number, body: unknown) {
   }
 }
 
-export async function handleSyncRequest(req: any, res: any) {
+export async function handleSyncRequest(req, res) {
   if (req.method === 'OPTIONS') {
     sendJson(res, 200, { ok: true });
     return;
@@ -149,7 +126,7 @@ export async function handleSyncRequest(req: any, res: any) {
 
     const urlObj = new URL(req.url || '/api/sync', 'http://localhost');
     const workspace =
-      (req.query?.workspace as string) ||
+      req.query?.workspace ||
       urlObj.searchParams.get('workspace') ||
       DEFAULT_WORKSPACE_ID;
 
@@ -277,7 +254,7 @@ export async function handleSyncRequest(req: any, res: any) {
     }
 
     sendJson(res, 405, { ok: false, error: 'Method not allowed' });
-  } catch (err: any) {
+  } catch (err) {
     console.error('[API /api/sync] Error:', err);
     sendJson(res, 500, {
       ok: false,
